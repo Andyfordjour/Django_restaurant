@@ -1,151 +1,204 @@
 # =====================================================================
-# FOLDER MIGRATION - ArkCase API calls  (paste at the end of Functions.psm1)
+# MigrateFolders.ps1   (replaces MigrateFolderToCase.ps1)
 #
-# Used by MigrateFolders.ps1. Work for both modules:
-#   -ObjectType "CASE_FILE"  = case files
-#   -ObjectType "COMPLAINT"  = matters
-# Like the other functions here, they use the module's $BaseUrl and $Headers.
-# (Get-AllCases, for case files, is already in the CASE MIGRATION section.)
+# WHAT IT DOES
+#   Takes a source folder that holds one subfolder per record, each named after an existing
+#   case file or matter, e.g.
+#       V:\Migration\Matters\
+#           Smith vs DOH\            <- matched to the matter titled "Smith vs DOH"
+#               Reports\2024\...
+#               letter.pdf
+#           Vape Nation Complaint\   <- matched to the matter titled "Vape Nation Complaint"
+#   For each subfolder: finds the record with the same title, then copies everything inside
+#   (folders and files, all levels) into that record's main folder in ArkCase.
+#
+# CHECKS
+#   - title not found in ArkCase          -> skipped (yellow)
+#   - title found 2+ times                -> DUPLICATE (magenta), skipped
+#   - a folder that already exists        -> reused, not created again
+#   - a file with the same name already in that folder -> skipped (grey), not uploaded again
+#   - empty (0-byte) files                -> skipped (ArkCase rejects them)
+#   So it is safe to run again: only what is missing gets added.
+#
+# HOW TO RUN IT
+#   .\MigrateFolders.ps1
+#     asks: environment, case files or matters, dry run or real run, the source folder, then YES
+#   No questions:  .\MigrateFolders.ps1 -Environment Stage -Module Matter -SourceFolder "V:\Migration\Matters" -WhatIf
+#
+# USES
+#   ScriptHelpers.ps1  - environment, run mode, YES, error text, name tidying
+#   Functions.psm1     - Get-AllCases, Get-AllMatters, Get-RootFolderId, Get-FolderContents,
+#                        New-EcmFolder, Send-FileToFolder
+#
+# RESULTS
+#   FolderMigrationLog_<environment>.csv - one line per file/folder, as a record only
+#   (reruns are decided by what is in ArkCase, not by the log).
 # =====================================================================
+param(
+    [string]$ModulePath   = "V:\CLS\Bureaus\EESStaff\_scripts\_Briefcase\TestingEnvironment\Functions.psm1",   # the module with the API calls
+    [string]$LogFolder    = "V:\CLS\Bureaus\EESStaff\_scripts\_Briefcase\TestingEnvironment",                  # where the log is saved
+    [string]$Environment  = "",                                     # Stage or Prod - empty = ask
+    [string]$Module       = "",                                     # Case or Matter - empty = ask
+    [string]$SourceFolder = "",                                     # the folder holding one subfolder per record - empty = ask
+    [switch]$WhatIf                                                 # dry run: shows what would happen, changes nothing
+)
 
-Add-Type -AssemblyName System.Net.Http                                             # needed for the file upload (uploadPart)
+# ----- SETUP -----
+. (Join-Path (Split-Path $ModulePath) "ScriptHelpers.ps1")                         # load the shared helpers (the dot runs the file inside this script)
+$EnvName = Start-BriefcaseScript -ModulePath $ModulePath -Environment $Environment  # secure connection + Functions.psm1 + Stage/Prod menu
+if (-not $EnvName) { return }                                                      # something went wrong -> stop (the reason is shown)
 
-
-# Every matter in ArkCase, 500 at a time. Each has "object_id_s" = ID and its title in "title_parseable".
-function Get-AllMatters {
-    $all = New-Object System.Collections.Generic.List[object]                      # the matters found so far
-    $start = 0                                                                     # where the next page starts
-    do {
-        $Url = "$BaseUrl/api/latest/plugin/search/COMPLAINT?start=$start&n=500"   # one page of up to 500 matters
-        $response = Invoke-RestMethod -Uri $Url -Method Get -Headers $Headers -ErrorAction Stop
-        $docs = @($response.response.docs)                                         # the matters on this page
-        foreach ($d in $docs) { $all.Add($d) }                                     # add them to the list
-        $total = [int]$response.response.numFound                                  # how many there are in total
-        $start += 500                                                              # next page
-    } while ($docs.Count -gt 0 -and $start -lt $total)                             # until every page is read
-    return ,$all                                                                   # the whole list
+foreach ($f in "Get-AllCases", "Get-AllMatters", "Get-RootFolderId", "Get-FolderContents", "New-EcmFolder", "Send-FileToFolder") {   # the API calls this script needs...
+    if (-not (Get-Command $f -ErrorAction SilentlyContinue)) {                     # ...one is missing from Functions.psm1
+        Write-Host "Function '$f' not found in $ModulePath - add the FOLDER MIGRATION section to the module." -ForegroundColor Red; return
+    }
 }
 
+# ----- CASE FILES OR MATTERS? -----
+if (-not $Module) {                                                                # not given -> ask
+    Write-Host "Which module?" -ForegroundColor Cyan
+    Write-Host "  1) Case files"
+    Write-Host "  2) Matters"
+    $answer = (Read-Host "Enter 1-2").Trim()
+    $Module = if ($answer -eq "1") { "Case" } elseif ($answer -eq "2") { "Matter" } else { "" }
+}
+if ($Module -eq "Case")       { $ObjectType = "CASE_FILE"; $Label = "case" }      # case files
+elseif ($Module -eq "Matter") { $ObjectType = "COMPLAINT"; $Label = "matter" }     # matters (stored as COMPLAINT in ArkCase)
+else { Write-Host "'$Module' is not Case or Matter - nothing done." -ForegroundColor Red; return }
 
-# The ID of a case's or matter's main (root) folder.
-#   $rootId = Get-RootFolderId -ObjectType CASE_FILE -ObjectId 288
-function Get-RootFolderId {
-    param(
-        [Parameter(Mandatory)] [string]$ObjectType,                                # CASE_FILE or COMPLAINT
-        [Parameter(Mandatory)] [long]$ObjectId                                     # the case or matter ID
-    )
-    $Url = "$BaseUrl/api/v1/service/ecm/folder/$ObjectType/$ObjectId"              # the record's main folder
-    $root = Invoke-RestMethod -Uri $Url -Method Get -Headers $Headers -ErrorAction Stop
-    return [long]$root.folderId                                                    # its folder ID
+# ----- DRY RUN OR REAL RUN -----
+$mode = Get-RunMode -WhatIf:$WhatIf -RealRunText "creates folders and uploads files"   # asks only without -WhatIf
+if ($null -eq $mode) { return }                                                    # not 1 or 2 -> stop
+$WhatIf = $mode
+
+# ----- THE SOURCE FOLDER -----
+if (-not $SourceFolder) { $SourceFolder = Read-Host "Enter the full path of the source folder (one subfolder per $Label)" }   # not given -> ask
+$SourceFolder = $SourceFolder.Trim().Trim('"').Trim("'")                           # remove spaces and quotes ("Copy as path" adds quotes)
+if (-not (Test-Path -LiteralPath $SourceFolder -PathType Container)) { Write-Host "Folder not found: $SourceFolder" -ForegroundColor Red; return }
+$recordFolders = @(Get-ChildItem -LiteralPath $SourceFolder -Directory)             # one subfolder per record
+Write-Host "Found $($recordFolders.Count) $Label folder(s) in $SourceFolder" -ForegroundColor Cyan
+$LogPath = Join-Path $LogFolder "FolderMigrationLog_$EnvName.csv"                   # this environment's log
+
+if (-not (Confirm-Run -WhatIf:$WhatIf -Action "UPLOAD into $($Label)s" -DryRunText "DRY RUN - nothing will be created or uploaded." -Summary ([ordered]@{   # dry run notice, or summary + YES
+        Environment = "$EnvName   $Global:StageUrl"
+        Module      = "$Module ($ObjectType)"
+        Source      = "$SourceFolder ($($recordFolders.Count) folders)"
+        Log         = $LogPath }))) { return }
+
+# ----- LOAD THE RECORDS: title -> every ID with that title -----
+Write-Host "Loading $($Label)s from ArkCase..." -ForegroundColor Cyan
+try { $records = if ($ObjectType -eq "CASE_FILE") { Get-AllCases } else { Get-AllMatters } }   # every case file or every matter
+catch { Write-Host "Could not load $($Label)s: $(Get-ErrorText $_)" -ForegroundColor Red; return }
+$byTitle = @{}                                                                     # tidied title -> list of IDs (2+ = duplicate)
+foreach ($r in $records) {
+    $title = if ($r.title_parseable) { $r.title_parseable } else { $r.title_t }    # the title in the search results
+    if (-not $title) { continue }                                                  # no title -> can't be matched
+    $k = Get-NameKey $title                                                        # single spaces, lower case
+    if ($byTitle.ContainsKey($k)) { $byTitle[$k] += [string]$r.object_id_s } else { $byTitle[$k] = @([string]$r.object_id_s) }
+}
+Write-Host "Loaded $($records.Count) $Label(s) ($($byTitle.Count) different titles)." -ForegroundColor Cyan
+if ($records.Count -gt 0 -and $byTitle.Count -eq 0) { Write-Host "No titles found in the search results - tell Claude which field holds the title." -ForegroundColor Red; return }
+
+# ----- COUNTERS AND LOG -----
+$stats = [ordered]@{ Matched = 0; NotFound = 0; Duplicates = 0; FoldersCreated = 0; FoldersExisting = 0; FilesUploaded = 0; FilesExisting = 0; FilesEmpty = 0; Failed = 0 }   # for the summary
+$log = New-Object System.Collections.Generic.List[object]                          # one line per item, for the log file
+function Add-LogLine { param($Record, $Path, $Kind, $Result, $Detail)              # add one line to the log
+    $log.Add([pscustomobject]@{ Record = $Record; Path = $Path; Kind = $Kind; Result = $Result; Detail = $Detail; Time = (Get-Date).ToString("s") })
 }
 
+# ----- COPY ONE LOCAL FOLDER INTO ONE ARKCASE FOLDER (and everything inside it) -----
+# $FolderId = 0 means the ArkCase folder doesn't exist yet (dry run): everything inside is new.
+function Copy-FolderContents {
+    param([long]$RecordId, [string]$RecordTitle, [string]$LocalFolder, [long]$FolderId, [string]$Indent)
 
-# What is already inside one folder: its subfolders and its files.
-# Gives back @{ Folders = @{ "name" = folderId }; Files = list of file names }.
-# Names are compared in lower case, so "Reports" and "reports" count as the same.
-function Get-FolderContents {
-    param(
-        [Parameter(Mandatory)] [string]$ObjectType,                                # CASE_FILE or COMPLAINT
-        [Parameter(Mandatory)] [long]$ObjectId,                                    # the case or matter ID
-        [Parameter(Mandatory)] [long]$FolderId                                     # the folder to look inside
-    )
-    $folders = @{}                                                                 # subfolder name -> its folder ID
-    $files   = New-Object System.Collections.Generic.List[string]                  # file names already there
-    $start = 0                                                                     # where the next page starts
-    do {
-        $Url = "$BaseUrl/api/v1/service/ecm/folder/$ObjectType/$ObjectId/${FolderId}?start=$start&n=500"   # one page of the folder's contents
-        $response = Invoke-RestMethod -Uri $Url -Method Get -Headers $Headers -ErrorAction Stop
-        $children = @($response.children)                                          # the items on this page
-        foreach ($c in $children) {
-            $name = ([string]$c.name).Trim().ToLower()                             # the item's name, lower case
-            if ([string]$c.objectType -match 'folder') { $folders[$name] = [long]$c.objectId }   # a subfolder -> remember its ID
-            else {                                                                 # a file -> remember its name...
-                $files.Add($name)
-                if ($c.ext) {                                                      # ...and its name with the extension, in case ArkCase stores them apart
-                    $ext = ([string]$c.ext).Trim().ToLower().TrimStart('.')
-                    $files.Add("$name.$ext")
-                }
+    # What is already in this ArkCase folder (nothing to look at for a folder that doesn't exist yet)
+    $existing = if ($FolderId -gt 0) { Get-FolderContents -ObjectType $ObjectType -ObjectId $RecordId -FolderId $FolderId } else { @{ Folders = @{}; Files = @() } }
+
+    # 1. The files in this folder
+    foreach ($file in Get-ChildItem -LiteralPath $LocalFolder -File) {
+        if ($file.Length -eq 0) {                                                  # empty file -> ArkCase rejects it
+            Write-Host "$Indent[skipped] $($file.Name) (empty file)" -ForegroundColor Yellow
+            $stats.FilesEmpty++; Add-LogLine $RecordTitle $file.FullName "File" "Skipped" "empty (0 bytes)"; continue
+        }
+        if ($existing.Files -contains $file.Name.ToLower()) {                      # same name already there -> don't upload again
+            Write-Host "$Indent[exists]  $($file.Name)" -ForegroundColor DarkGray
+            $stats.FilesExisting++; continue
+        }
+        if ($WhatIf) { Write-Host "$Indent[would upload] $($file.Name) ($([math]::Round($file.Length / 1KB, 1)) KB)" -ForegroundColor DarkGray; $stats.FilesUploaded++; continue }
+        try {
+            Send-FileToFolder -ObjectType $ObjectType -ObjectId $RecordId -FolderId $FolderId -File $file   # upload it (Functions.psm1)
+            Write-Host "$Indent[uploaded] $($file.Name)" -ForegroundColor Green
+            $stats.FilesUploaded++; Add-LogLine $RecordTitle $file.FullName "File" "Uploaded" ""
+        }
+        catch {                                                                    # this file failed -> note it and carry on
+            $why = Get-ErrorText $_
+            Write-Host "$Indent[FAILED]  $($file.Name) - $why" -ForegroundColor Red
+            $stats.Failed++; Add-LogLine $RecordTitle $file.FullName "File" "Failed" $why
+        }
+    }
+
+    # 2. The subfolders: reuse or create, then go inside
+    foreach ($dir in Get-ChildItem -LiteralPath $LocalFolder -Directory) {
+        $key = $dir.Name.Trim().ToLower()                                          # compare names in lower case
+        if ($existing.Folders.ContainsKey($key)) {                                 # already there -> reuse it
+            $subId = $existing.Folders[$key]
+            Write-Host "$Indent[folder exists] $($dir.Name)" -ForegroundColor DarkGray
+            $stats.FoldersExisting++
+        }
+        elseif ($WhatIf) {                                                         # dry run -> would create it
+            Write-Host "$Indent[would create folder] $($dir.Name)" -ForegroundColor DarkGray
+            $stats.FoldersCreated++; $subId = 0
+        }
+        else {
+            try {
+                $subId = New-EcmFolder -ParentFolderId $FolderId -FolderName $dir.Name   # create it (Functions.psm1)
+                Write-Host "$Indent[folder created] $($dir.Name)" -ForegroundColor Cyan
+                $stats.FoldersCreated++; Add-LogLine $RecordTitle $dir.FullName "Folder" "Created" "ID $subId"
+            }
+            catch {                                                                # folder failed -> skip it and everything inside, carry on
+                $why = Get-ErrorText $_
+                Write-Host "$Indent[FAILED]  folder $($dir.Name) - $why (its contents were skipped)" -ForegroundColor Red
+                $stats.Failed++; Add-LogLine $RecordTitle $dir.FullName "Folder" "Failed" $why; continue
             }
         }
-        $total = [int]$response.totalChildren                                      # how many items in total
-        $start += 500                                                              # next page
-    } while ($children.Count -gt 0 -and $start -lt $total)                         # until every page is read
-    return @{ Folders = $folders; Files = $files }
+        Copy-FolderContents -RecordId $RecordId -RecordTitle $RecordTitle -LocalFolder $dir.FullName -FolderId $subId -Indent "$Indent    "   # same again, one level down
+    }
 }
 
-
-# Create one folder inside a parent folder. Gives back the new folder's ID.
-#   PUT /api/v1/service/ecm/folder/{parentFolderId}/{folderName}
-function New-EcmFolder {
-    param(
-        [Parameter(Mandatory)] [long]$ParentFolderId,                              # the folder to create it in
-        [Parameter(Mandatory)] [string]$FolderName                                 # the new folder's name
-    )
-    $name   = [Uri]::EscapeDataString($FolderName)                                 # make the name safe for a web address
-    $Url    = "$BaseUrl/api/v1/service/ecm/folder/$ParentFolderId/$name"
-    $folder = Invoke-RestMethod -Uri $Url -Method Put -Headers $Headers -ErrorAction Stop
-    return [long]$folder.id                                                        # the new folder's ID
-}
-
-
-# Upload one file into a folder (3 steps: beginUpload, uploadPart for each piece, completeUpload).
-#   Send-FileToFolder -ObjectType CASE_FILE -ObjectId 288 -FolderId 1234 -File (Get-Item "C:\x\report.pdf")
-function Send-FileToFolder {
-    param(
-        [Parameter(Mandatory)] [string]$ObjectType,                                # CASE_FILE or COMPLAINT
-        [Parameter(Mandatory)] [long]$ObjectId,                                    # the case or matter ID
-        [Parameter(Mandatory)] [long]$FolderId,                                    # the folder to put it in
-        [Parameter(Mandatory)] $File                                               # the file (from Get-Item / Get-ChildItem)
-    )
-    # Step 1: beginUpload -> an upload ID + ArkCase's plan (how many pieces, how big)
-    $name  = [Uri]::EscapeDataString($File.Name)
-    $Url   = "$BaseUrl/api/v1/service/ecm/beginUpload?fileName=$name&fileSize=$($File.Length)&folderId=$FolderId&parentObjectId=$ObjectId&parentObjectType=$ObjectType"
-    $begin = Invoke-RestMethod -Uri $Url -Method Get -Headers $Headers -ErrorAction Stop
-
-    $uploadId = [Uri]::EscapeDataString($begin.uploadId)                           # the upload ID, made safe for a web address (it can contain #)
-    $numParts = [int]$begin.acmUploadPlan.numParts                                 # how many pieces
-    $partSize = [long]$begin.acmUploadPlan.partSize                                # how big each piece is
-    if ($numParts -lt 1) { $numParts = 1 }                                         # no plan -> one piece
-    if ($partSize -le 0) { $partSize = $File.Length }                              # no size -> the whole file
-
-    # Step 2: uploadPart, once per piece (sent as a form, so it uses HttpClient)
-    $client = New-Object System.Net.Http.HttpClient                                # the sender for the pieces
-    $client.DefaultRequestHeaders.Add("Authorization", $Headers["Authorization"])  # the same token as every other call
-    $client.Timeout = [TimeSpan]::FromMinutes(30)                                  # allow time for bigger files
-    $stream = [System.IO.File]::OpenRead($File.FullName)                           # open the file for reading
+# ----- GO THROUGH THE RECORD FOLDERS -----
+foreach ($rf in $recordFolders) {
+    Write-Host ""; Write-Host "[$($rf.Name)]"                                       # a blank line, then the folder name
+    $ids = @($byTitle[(Get-NameKey $rf.Name)] | Where-Object { $_ })                # every record with this title
+    if ($ids.Count -eq 0) {                                                        # no record with this title
+        Write-Host "  no $Label titled '$($rf.Name)' in ArkCase - skipped" -ForegroundColor Yellow
+        $stats.NotFound++; Add-LogLine $rf.Name $rf.FullName "Record" "NotFound" ""; continue
+    }
+    if ($ids.Count -gt 1) {                                                        # 2+ records with this title -> can't tell which
+        Write-Host "  DUPLICATE - $($ids.Count) $($Label)s have this title (IDs $($ids -join ', ')) - skipped" -ForegroundColor Magenta
+        $stats.Duplicates++; Add-LogLine $rf.Name $rf.FullName "Record" "Duplicate" ($ids -join ', '); continue
+    }
+    $recordId = [long]$ids[0]                                                      # exactly one -> this is the record
+    $stats.Matched++
     try {
-        for ($part = 1; $part -le $numParts; $part++) {
-            $size   = [int][Math]::Min($partSize, $File.Length - $stream.Position) # this piece's size
-            $buffer = New-Object byte[] $size                                      # room for it
-            [void]$stream.Read($buffer, 0, $size)                                  # read it
-
-            $form     = New-Object System.Net.Http.MultipartFormDataContent        # a form...
-            $fileData = New-Object System.Net.Http.ByteArrayContent(,$buffer)      # ...holding the piece...
-            $form.Add($fileData, '"partOfFile"', '"' + $File.Name + '"')           # ...under "partOfFile" (quotes needed by the Java server)
-
-            $Url  = "$BaseUrl/api/v1/service/ecm/uploadPart?uploadId=$uploadId&partNumber=$part&folderId=$FolderId&partSize=$size"
-            $resp = $client.PutAsync($Url, $form).Result                           # send the piece
-            if (-not $resp.IsSuccessStatusCode) {                                  # refused -> stop this file, never "complete" a broken one
-                throw "uploadPart $part of $numParts failed: $([int]$resp.StatusCode) $($resp.Content.ReadAsStringAsync().Result)"
-            }
-        }
+        $rootId = Get-RootFolderId -ObjectType $ObjectType -ObjectId $recordId      # the record's main folder
+        Write-Host "  $Label $recordId - main folder $rootId" -ForegroundColor Cyan
+        Copy-FolderContents -RecordId $recordId -RecordTitle $rf.Name -LocalFolder $rf.FullName -FolderId $rootId -Indent "    "   # copy everything inside
     }
-    finally {
-        $stream.Dispose()                                                          # always release the file...
-        $client.Dispose()                                                          # ...and the sender
+    catch {                                                                        # couldn't read the record's folders -> note it, next record
+        $why = Get-ErrorText $_
+        Write-Host "  FAILED: $why" -ForegroundColor Red
+        $stats.Failed++; Add-LogLine $rf.Name $rf.FullName "Record" "Failed" $why
     }
-
-    # Step 3: completeUpload -> ArkCase saves the file in the folder
-    $body = @{
-        uploadId         = $begin.uploadId                                         # the upload from step 1
-        fileName         = $File.Name                                              # the file's name
-        originalFileName = $File.Name
-        parentObjectId   = $ObjectId                                               # the case or matter
-        parentObjectType = $ObjectType                                             # CASE_FILE or COMPLAINT
-        targetFolderId   = $FolderId                                               # the folder
-    } | ConvertTo-Json
-    $Url = "$BaseUrl/api/v1/service/ecm/completeUpload"
-    Invoke-RestMethod -Uri $Url -Method Post -Headers $Headers -ErrorAction Stop `
-        -Body ([System.Text.Encoding]::UTF8.GetBytes($body)) -ContentType "application/json; charset=utf-8" | Out-Null   # save it (UTF-8, so accented names survive)
 }
 
+# ----- SUMMARY -----
+Write-Host ""
+$verb = if ($WhatIf) { "would be" } else { "were" }                                # wording depends on the run
+Write-Host "Finished. $($Label)s matched: $($stats.Matched)   not found: $($stats.NotFound)   duplicates: $($stats.Duplicates)" -ForegroundColor Cyan
+Write-Host "  Folders: $($stats.FoldersCreated) $verb created, $($stats.FoldersExisting) already there" -ForegroundColor Cyan
+Write-Host "  Files:   $($stats.FilesUploaded) $verb uploaded, $($stats.FilesExisting) already there, $($stats.FilesEmpty) empty skipped" -ForegroundColor Cyan
+Write-Host "  Failed:  $($stats.Failed)" -ForegroundColor $(if ($stats.Failed) { "Red" } else { "Cyan" })
+if (-not $WhatIf -and $log.Count -gt 0) {                                          # real run -> add this run's lines to the log
+    $log | Export-Csv -LiteralPath $LogPath -NoTypeInformation -Encoding UTF8 -Append
+    Write-Host "Log: $LogPath" -ForegroundColor Cyan
+}
