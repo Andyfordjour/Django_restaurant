@@ -1,142 +1,135 @@
 # =====================================================================
-# CloseCasesFromCsv.ps1
+# ADD ORGANIZATIONS TO BRIEFCASE FROM A CSV
 #
-# WHAT IT DOES
-#   Loads every case from ArkCase and matches them to the spreadsheet by Case Title
-#   (the same CSV as CreateCasesFromCsv.ps1). For every row whose Status is "Closed", the matching
-#   case is changed to CLOSED with the row's Case Resolution (optional - blank is allowed) - the same call the
-#   "Change Case Status" screen makes.
-#     - title found once        -> checked, and closed if it isn't already
-#     - title found 2+ times    -> DUPLICATE (magenta), not closed - fix it in ArkCase first
-#     - title not in ArkCase    -> skipped (yellow)
+# HOW TO RUN
+#   .\AddOrganizations.ps1
+#     asks: which environment, 1) dry run or 2) real run, then the CSV name
+#     a real run shows a summary and only starts when you type YES
+#   Dry run without the question:  .\AddOrganizations.ps1 -WhatIf
+#              (reads the CSV and Briefcase, shows what WOULD be created, but creates nothing)
 #
-# NOTE ON APPROVAL
-#   By default the case is CLOSED directly - no approval (tested on Stage: changeCaseStatusFlow = false).
-#   -UseApprovalFlow $true does what the screen does instead: the case goes to "IN APPROVAL"
-#   and waits for the approver (-ApproverLogin) to approve it.
-#
-# HOW TO RUN IT
-#   .\CloseCasesFromCsv.ps1                                   asks: environment, dry/real run
-#   .\CloseCasesFromCsv.ps1 -Environment Stage -WhatIf        no questions, dry run
-#
-# RESULTS
-#   CaseCloseLog_<environment>.csv - one line per row, as a record only.
-#   Reruns are decided by ArkCase, not the log: a case that is already CLOSED (or IN APPROVAL)
-#   in ArkCase is skipped; anything else marked Closed in the sheet is closed.
+# CSV columns: OrganizationName, OrganizationType
+# Uses from Functions.psm1: GetOrganizationFromBriefcase (the duplicate check), AddOrganization
 # =====================================================================
 param(
-    [string]$ModulePath  = "V:\CLS\Bureaus\EESStaff\_scripts\_Briefcase\TestingEnvironment\Functions.psm1",   # for the environment picker (URL + token)
-    [string]$CsvPath     = "",                                   # the same spreadsheet as the case script - empty = ask
-    [string]$LogFolder   = "V:\CLS\Bureaus\EESStaff\_scripts\_Briefcase\TestingEnvironment",                    # where the close log is saved
-    [string]$Environment = "",                                   # Stage or Prod - empty = ask
-    [string]$KeyColumn   = "Case Title",                         # the column matched against the case titles in ArkCase
-    [string]$ApproverLogin = "",                                 # only with -UseApprovalFlow $true: who approves, e.g. "santha.chinnadurai@its.ny.gov" - empty = ask
-    [string]$OwningGroup = "DOH_INV_DIRECTOR@ITS.NY.GOV",        # only with -UseApprovalFlow $true: the group sent with the approval
-    [bool]$UseApprovalFlow = $false,                             # $false = close directly (default); $true = like the screen (goes to IN APPROVAL)
-    [switch]$WhatIf                                              # dry run: shows what would happen, changes nothing
+    [switch]$WhatIf                                                                     # type -WhatIf for a dry run (no question asked)
 )
 
-# ----- SETUP (shared helpers: ScriptHelpers.ps1, in the same folder as Functions.psm1) -----
-. (Join-Path (Split-Path $ModulePath) "ScriptHelpers.ps1")                        # load the shared helpers (the dot runs the file inside this script)
-$EnvName = Start-BriefcaseScript -ModulePath $ModulePath -Environment $Environment  # secure connection + Functions.psm1 + Stage/Prod menu
+# --- SETUP (shared helpers: ScriptHelpers.ps1) ---
+. "V:\CLS\Bureaus\EESStaff\_scripts\_Briefcase\TestingEnvironment\ScriptHelpers.ps1"   # load the shared helpers (the dot runs the file inside this script)
+$EnvName = Start-BriefcaseScript -ModulePath "V:\CLS\Bureaus\EESStaff\_scripts\_Briefcase\TestingEnvironment\Functions.psm1"   # secure connection + Functions.psm1 + Stage/Prod menu
 if (-not $EnvName) { return }                                                      # something went wrong -> stop (the reason is shown)
-foreach ($f in "Get-AllCases", "GetCaseByID", "Close-Case") {                     # this script uses these three from Functions.psm1
-    if (-not (Get-Command $f -ErrorAction SilentlyContinue)) {                          # one of them is missing from Functions.psm1...
-        Write-Host "Function '$f' not found in $ModulePath." -ForegroundColor Red; return # ...say which one, and stop
-    }
-}
-$CloseLogPath = Join-Path $LogFolder "CaseCloseLog_$EnvName.csv"                   # this script's own log
 
-$mode = Get-RunMode -WhatIf:$WhatIf -RealRunText "closes the cases"              # dry run or real run? (asks only without -WhatIf)
+$mode = Get-RunMode -WhatIf:$WhatIf -RealRunText "creates the organizations"             # dry run or real run? (asks only without -WhatIf)
 if ($null -eq $mode) { return }                                                    # not 1 or 2 -> stop
 $WhatIf = $mode                                                                         # store the answer: $true = dry run, $false = real run
-if ($UseApprovalFlow -and -not $ApproverLogin) {                                   # the approval needs an approver...
-    $ApproverLogin = (Read-Host "Approver login (e.g. first.last@its.ny.gov)").Trim()   # ...ask for one
-    if (-not $ApproverLogin) { Write-Host "No approver given - nothing done." -ForegroundColor Red; return } # no approver typed -> stop
-}
 
-# ----- HELPERS -----
-# Get-ErrorText, Get-RowValue and Get-NameKey are in ScriptHelpers.ps1
-function Get-ChangeDate {                                                          # the moment the script closes the case, e.g. "2026-11-20T14:21:05.000"
-    return (Get-Date).ToUniversalTime().ToString("yyyy-MM-dd'T'HH:mm:ss.fff")      # now, in UTC - the same as the screen sends
-}
-
-# ----- ARKCASE CALLS -----
-# Get-AllCases (every case in ArkCase) is in Functions.psm1 - this script uses that one.
-# GetCaseByID (read one case) is also in Functions.psm1 - this script uses it to read a case's status.
-# Close-Case (the "change status" call) is also in Functions.psm1 - this script uses that one.
-
-# ----- MAIN PART -----
-$csv = Read-CsvFromFolder -Folder (Split-Path $ModulePath) -Path $CsvPath         # ask for the CSV (a name in the Functions.psm1 folder, or a full path)
+# --- ASK FOR THE CSV FILE, CHECK IT EXISTS, READ IT ---
+$csv = Read-CsvFromFolder -Folder "V:\CLS\Bureaus\EESStaff\_scripts\_Briefcase\TestingEnvironment"   # asks for the file name, checks it, reads it
 if (-not $csv) { return }                                                          # file not found -> stop
-$rows = @($csv.Rows | Where-Object { $_.$KeyColumn })                              # every row with a Case Title
-Write-Host "Loading cases from ArkCase..." -ForegroundColor Cyan                        # show that loading has started
-try { $allCases = Get-AllCases }                                                   # every case in ArkCase (Get-AllCases is in Functions.psm1)
-catch { Write-Host "Could not load cases: $(Get-ErrorText $_)" -ForegroundColor Red; return } # loading failed -> show why and stop
-$caseIds = @{}                                                                     # title -> list of case IDs with that title
-foreach ($c in $allCases) {                                                             # go through the cases one at a time
-    $title = if ($c.title_parseable) { $c.title_parseable } else { $c.title_t }    # the case title in the search results
-    if (-not $title) { continue }                                                       # no title -> skip it
-    $k = Get-NameKey $title                                                             # its tidied title (single spaces, lower case)
-    if ($caseIds.ContainsKey($k)) { $caseIds[$k] += [string]$c.object_id_s } else { $caseIds[$k] = @([string]$c.object_id_s) } # add its ID to that title's list (2+ IDs = duplicate)
-}
-Write-Host "Loaded $($allCases.Count) case(s) from ArkCase ($($caseIds.Count) different titles)." -ForegroundColor Cyan # how many cases, and how many different titles
-if ($allCases.Count -gt 0 -and $caseIds.Count -eq 0) { Write-Host "No case titles found in the search results - tell Claude which field holds the title." -ForegroundColor Red; return } # cases but no titles -> the title field has another name; stop
-$closeLog = @{}                                                                    # this script's earlier results (kept as a record - not used to skip)
-if (Test-Path -LiteralPath $CloseLogPath) { foreach ($e in Import-Csv -LiteralPath $CloseLogPath -Encoding UTF8) { $closeLog[$e.Key] = $e } } # read this script's earlier log, if there is one (a record only)
+$sourceFile = $csv.Path                                                              # the full path
+$OrganizationsList = $csv.Rows                                                              # every row of the CSV
 
-$toClose = @($rows | Where-Object { (Get-RowValue -Row $_ -ColumnName "Status").Trim() -eq "Closed" })   # only rows marked Closed
-Write-Host "Read $($rows.Count) row(s); $($toClose.Count) marked Closed." -ForegroundColor Cyan # how many rows, and how many are marked Closed
-if (-not (Confirm-Run -WhatIf:$WhatIf -Action "CLOSE cases" -DryRunText "DRY RUN - nothing will be changed." -Summary ([ordered]@{   # dry run notice, or summary + YES
+if (-not (Confirm-Run -WhatIf:$WhatIf -Action "CREATE organizations" -Summary ([ordered]@{   # dry run notice, or summary + YES
         Environment = "$EnvName   $Global:StageUrl"                                     # summary line: which environment and server
-        Rows        = "$($toClose.Count) marked Closed"                                 # summary line: how many rows will be closed
-        Approval    = $(if ($UseApprovalFlow) { "yes - approver $ApproverLogin" } else { 'no - close directly' }) }))) { return } # summary line: approval or not (not YES -> stop)
+        Spreadsheet = "$sourceFile ($($OrganizationsList.Count) rows)" }))) { return }  # summary line: which file and how many rows (not YES -> stop)
 
-$LogColumns = "Key","CaseId","Resolution","ChangeDate","StatusBefore","StatusAfter","Status","Error","Time"   # the close log's columns
-$done = 0; $failed = 0; $skipped = 0; $dupes = 0                                   # counters for the summary
+# 3.b Collect the rows that fail
+$FailedOrganization = New-Object System.Collections.Generic.List[string]
 
-foreach ($row in $rows) {                                                          # every row - those not marked Closed are skipped with a note
-    $key = $row.$KeyColumn.Trim()                                                  # this row's Case Title
-    Write-Host ""; Write-Host "[$key]"                                                  # a blank line, then this row's Case Title
-    $sheetStatus = (Get-RowValue -Row $row -ColumnName "Status").Trim()            # the row's Status in the sheet, e.g. Closed / Open
-    if ($sheetStatus -ne "Closed") {                                               # not Closed -> leave the case as it is
-        $shown = if ($sheetStatus) { $sheetStatus } else { "blank" }                    # what to show: the status, or 'blank' if the cell is empty
-        Write-Host "  status in the sheet is '$shown' - not closed, skipped" -ForegroundColor DarkGray; $skipped++; continue # grey note, count it, go to the next row
+# Step 1 - DUPLICATE CHECK: load every organization already in Briefcase
+# Names are compared without caring about capitals or extra spaces,
+# so "Vape Nation LLC" and "vape  nation llc" count as the same organization.
+# (Get-NameKey and Get-ErrorText are in ScriptHelpers.ps1)
+Write-Host "Loading existing organizations from Briefcase..." -ForegroundColor Cyan
+$existing = @{}      # name key -> list of EVERY organization ID with that name (2 or more = duplicate in Briefcase)
+try {                                                                                   # anything inside 'try' that fails goes to 'catch' below
+    $allOrgs = @(GetOrganizationFromBriefcase)      # every organization in Briefcase (up to 500), duplicates included
+    foreach ($o in $allOrgs) {                                                          # go through the organizations one at a time
+        $k = Get-NameKey $o.name                                                        # their tidied name (single spaces, lower case)
+        if ($existing.ContainsKey($k)) { $existing[$k] += [string]$o.object_id_s }    # name seen before - add this ID to its list
+        else                           { $existing[$k] = @([string]$o.object_id_s) }  # first time this name is seen
     }
-    $result = [ordered]@{ Key = $key; CaseId = ""; Resolution = ""; ChangeDate = ""; StatusBefore = ""; StatusAfter = ""; Status = ""; Error = ""; Time = (Get-Date).ToString("s") } # this row's line for the close log
-    try {                                                                               # anything inside 'try' that fails goes to 'catch' below
-        $ids = @($caseIds[(Get-NameKey $key)])                                   # every ArkCase case with this title
-        if (-not $caseIds.ContainsKey((Get-NameKey $key))) { Write-Host "  no case with this title in ArkCase - skipped" -ForegroundColor Yellow; $skipped++; continue } # title not in Briefcase -> yellow note, next row
-        if ($ids.Count -gt 1) { Write-Host "  DUPLICATE - $($ids.Count) cases have this title (IDs $($ids -join ', ')) - not closed" -ForegroundColor Magenta; $dupes++; continue } # title in Briefcase 2+ times -> DUPLICATE, next row
-        $caseId = $ids[0]                                                          # exactly one - this is the case
-        $result.CaseId = $caseId                                                        # note the case ID for the log
-        $resolution = (Get-RowValue -Row $row -ColumnName "Case Resolution").Trim()   # e.g. Unsubstantiated
-        $resText = if ($resolution) { "resolution '$resolution'" } else { "no resolution" }   # for the messages (Case Resolution is optional)
-        $result.Resolution = $resolution                                                # note the resolution for the log
-        $result.ChangeDate = Get-ChangeDate                                        # closed now (the sheet's Closing Date is not used)
+}
+catch {                                                                                 # loading failed...
+    # Without this list the script can't tell what already exists, so it stops rather than risk duplicates
+    $msg = Get-ErrorText $_
+    Write-Host "Could not load existing organizations: $msg" -ForegroundColor Red       # ...show why
+    return                                                                              # ...and stop, rather than risk duplicates
+}
+Write-Host "Found $($allOrgs.Count) existing organization(s)." -ForegroundColor Cyan    # how many organizations Briefcase has
 
-        $before = (GetCaseByID -CaseID $caseId -ErrorAction Stop).status          # where the case is now (GetCaseByID is in Functions.psm1)
-        $result.StatusBefore = $before                                                  # note the status before, for the log
-        if ($before -in "CLOSED", "IN APPROVAL") { Write-Host "  case $caseId is already $before - skipped" -ForegroundColor DarkGray; $skipped++; continue } # already closed (or waiting for approval) -> nothing to do
+# 4. Loop through each organization and send the API request
+$row     = 1   # row number (row 1 is the header)
+$created = 0   # how many were created (or would be, in a dry run)
+$skipped = 0   # how many already existed
+$duplicates = New-Object System.Collections.Generic.List[string]   # CSV names found 2 or more times in Briefcase
 
-        if ($WhatIf) { Write-Host "  [would close case $caseId ($before -> CLOSED), $resText, date $($result.ChangeDate)]" -ForegroundColor DarkGray; $done++; continue } # dry run -> only say what would happen
+foreach ($Organization in $OrganizationsList) {                                         # go through the CSV one row at a time
+    $row++                                                                              # this row's number in the CSV (row 1 is the header)
 
-        Close-Case -CaseId $caseId -Resolution $resolution -ChangeDate $result.ChangeDate `
-                   -UseApprovalFlow $UseApprovalFlow -ApproverLogin $ApproverLogin -OwningGroup $OwningGroup   # send the change (Close-Case is in Functions.psm1)
-        $result.StatusAfter = (GetCaseByID -CaseID $caseId -ErrorAction Stop).status   # read it back (IN APPROVAL or CLOSED)
-        Write-Host "  case $caseId : $before -> $($result.StatusAfter) ($resText)" -ForegroundColor Green # green = closed; shows the status before and after
-        $result.Status = "Sent"; $done++                                                # mark the row as sent, and count it
+    # Skip the row if the name or type is empty
+    if ([string]::IsNullOrWhiteSpace($Organization.OrganizationName) -or [string]::IsNullOrWhiteSpace($Organization.OrganizationType)) {
+        $FailedOrganization.Add("Row ${row}: SKIPPED (missing OrganizationName or OrganizationType)") # note it for the summary
+        Write-Warning "Row ${row}: skipping - missing OrganizationName or OrganizationType." # warn
+        continue                                                                        # go to the next row
     }
-    catch {                                                                             # something failed on this row...
-        $result.Status = "Failed"; $result.Error = Get-ErrorText $_                # keep the reason for the log
-        Write-Host "  FAILED: $($result.Error)" -ForegroundColor Red; $failed++         # ...show why, count it, and carry on
+
+    # The name and type for this row
+    $orgName = ([string]$Organization.OrganizationName).Trim()
+    $orgType = ([string]$Organization.OrganizationType).Trim()                          # the type, no outer spaces
+
+    # Step 2 - Is this name already in Briefcase (or added earlier in this run)?
+    #   2 or more matches -> DUPLICATE printout, not created
+    #   1 match           -> already exists, not created
+    #   no match          -> create it (below)
+    $key = Get-NameKey $orgName
+    if ($existing.ContainsKey($key)) {                                                  # this name is already in Briefcase (or was added this run)
+        $ids = @($existing[$key])                                                       # every ID with that name
+        if ($ids.Count -ge 2) {                                                         # 2 or more -> DUPLICATE
+            Write-Host "Row ${row}: DUPLICATE - $orgName is in Briefcase $($ids.Count) times (IDs $($ids -join ', ')) - not created" -ForegroundColor Magenta # magenta = a name to clean up in Briefcase
+            $duplicates.Add("Row ${row}: $orgName - $($ids.Count) times (IDs $($ids -join ', '))") # note it for the summary
+        }
+        else {                                                                          # exactly 1 -> already exists
+            Write-Host "Row ${row}: $orgName already exists (ID $($ids[0])) - skipped" -ForegroundColor DarkGray # grey = nothing to do
+            $skipped++                                                                  # count it
+        }
+        continue                                                                        # either way, go to the next row
     }
-    if (-not $WhatIf -and $result.Status) {                                        # save this row straight away (real run only)
-        $closeLog[$key] = [pscustomobject]$result                                       # put this row's line in the log list
-        $closeLog.Values | Select-Object $LogColumns | Export-Csv -LiteralPath $CloseLogPath -NoTypeInformation -Encoding UTF8 # write the whole log file again
+
+    # Dry run: only say what would happen, then move on to the next row
+    if ($WhatIf) {
+        Write-Host "Row ${row}: $orgName (type $orgType) - would create" -ForegroundColor Yellow # yellow = this would be a new organization
+        $created++                                                                      # count it
+        $existing[$key] = @("(new)")   # so a repeat later in the CSV shows as "already exists", like a real run
+        continue                                                                        # go to the next row
+    }
+
+    Write-Host "Row ${row}: creating organization $orgName as type $orgType..." -NoNewline # real run -> create it (the result goes on the same line)
+
+    try {                                                                               # if AddOrganization fails, 'catch' below takes over
+        # Send the request to Briefcase
+        $Response = AddOrganization -orgName $orgName -orgType $orgType
+        Write-Host " [SUCCESS] (ID: $($Response.organizationId))" -ForegroundColor Green # show the new organization's ID
+        $created++                                                                      # count it
+
+        # Step 3 - Remember the new name, so a repeat later in the CSV is also skipped
+        $existing[$key] = @([string]$Response.organizationId)
+    }
+    catch {                                                                             # creating failed...
+        $msg = Get-ErrorText $_                                                         # ...Briefcase's reason (or PowerShell's)
+        Write-Host " [FAILED] $msg" -ForegroundColor Red                                # ...show it
+        $FailedOrganization.Add("Row ${row}: $orgName ($orgType) - $msg")               # ...note it for the summary, and carry on
     }
 }
 
-Write-Host ""                                                                           # a blank line
-Write-Host "Finished. $(if ($WhatIf) { 'Would close' } else { 'Sent' }): $done   Failed: $failed   Skipped: $skipped   Duplicates: $dupes" -ForegroundColor Cyan # the totals
-if (-not $WhatIf) { Write-Host "Results saved to $CloseLogPath" -ForegroundColor Cyan } # after a real run, say where the log is
+# Summary
+Write-Host ""
+$createdLabel = if ($WhatIf) { "Would create" } else { "Created" }                      # the wording depends on the run
+Write-Host "Process complete! ${createdLabel}: $created   Already existed: $skipped   Duplicates: $($duplicates.Count)   Problems: $($FailedOrganization.Count)" -ForegroundColor Cyan # the totals
+if ($duplicates.Count -gt 0) {                                                          # any duplicates -> list them
+    Write-Host "Duplicates in Briefcase (not created - clean these up in Briefcase):" -ForegroundColor Magenta # heading for the duplicate list
+    $duplicates | ForEach-Object { Write-Host "  $_" -ForegroundColor Magenta }         # one line each
+}
+$FailedOrganization | ForEach-Object { Write-Host "  $_" -ForegroundColor Yellow }      # list each problem row
+if ($WhatIf) { Write-Host "DRY RUN - nothing was created. Run again without -WhatIf to create them." -ForegroundColor Yellow } # reminder after a dry run
