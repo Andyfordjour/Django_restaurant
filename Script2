@@ -1,11 +1,12 @@
 # =====================================================================
-# ScriptHelpers.psm1
+# ScriptHelpers.ps1   (a normal script file, not a module)
 #
 # Shared pieces used by every migration script (people, organizations, create cases, close cases).
 # Nothing in here calls ArkCase - the API calls stay in Functions.psm1.
 #
-# HOW A SCRIPT USES IT
-#   Import-Module "V:\CLS\Bureaus\EESStaff\_scripts\_Briefcase\TestingEnvironment\ScriptHelpers.psm1" -Force
+# HOW A SCRIPT USES IT  ("dot-sourcing": the dot and a space, then the path)
+#   . "V:\CLS\Bureaus\EESStaff\_scripts\_Briefcase\TestingEnvironment\ScriptHelpers.ps1"
+#   This runs the file inside the calling script, so its functions become part of that script.
 #
 # NOTE: a helper can't stop the script that called it, and can't change the script's variables.
 #       So helpers RETURN an answer, and the script decides:  if (-not $answer) { return }
@@ -132,5 +133,3 @@ function Read-CsvFromFolder {
     Write-Host "Found $($rows.Count) row(s)." -ForegroundColor Cyan                     # how many rows
     return [pscustomobject]@{ Path = $path; Rows = $rows }                              # give back the full path and the rows
 }
-
-Export-ModuleMember -Function Start-BriefcaseScript, Get-RunMode, Confirm-Run, Get-ErrorText, Get-NameKey, Get-RowValue, Read-CsvFromFolder # the helpers a script can use after Import-Module
