@@ -1,1 +1,136 @@
+# =====================================================================
+# ScriptHelpers.psm1
+#
+# Shared pieces used by every migration script (people, organizations, create cases, close cases).
+# Nothing in here calls ArkCase - the API calls stay in Functions.psm1.
+#
+# HOW A SCRIPT USES IT
+#   Import-Module "V:\CLS\Bureaus\EESStaff\_scripts\_Briefcase\TestingEnvironment\ScriptHelpers.psm1" -Force
+#
+# NOTE: a helper can't stop the script that called it, and can't change the script's variables.
+#       So helpers RETURN an answer, and the script decides:  if (-not $answer) { return }
+# =====================================================================
 
+
+# ----- 1. SETUP: secure connection, load Functions.psm1, pick the environment -----
+# Gives back the environment's name ("Stage" / "Prod"), or nothing if it went wrong (the reason is shown in red).
+#   $EnvName = Start-BriefcaseScript -ModulePath $ModulePath [-Environment Stage]
+function Start-BriefcaseScript {
+    param(                                                                              # the settings this helper takes:
+        [Parameter(Mandatory)] [string]$ModulePath,                                # where Functions.psm1 is
+        [string]$Environment = ""                                                  # Stage or Prod - empty = show the menu
+    )
+    [Net.ServicePointManager]::SecurityProtocol = [Net.SecurityProtocolType]::Tls12   # the secure connection type the server needs
+    Import-Module $ModulePath -Force -Global                                       # load Functions.psm1 (-Global = the calling script can use it too)
+    if (-not (Get-Command Select-BriefcaseEnvironment -ErrorAction SilentlyContinue)) {   # the environment picker must be in the module
+        Write-Host "Select-BriefcaseEnvironment not found in $ModulePath." -ForegroundColor Red # not there -> say so...
+        return $null                                                                    # ...and give back nothing (the script then stops)
+    }
+    try   { return (Select-BriefcaseEnvironment -Name $Environment) }             # Stage / Prod menu - points every API call at it
+    catch { Write-Host $_.Exception.Message -ForegroundColor Red; return $null }   # wrong choice or empty token -> show why
+}
+
+
+# ----- 2. DRY RUN OR REAL RUN -----
+# Gives back $true = dry run, $false = real run, or $null for an answer that isn't 1 or 2.
+# If -WhatIf was already typed, it doesn't ask.
+#   $mode = Get-RunMode -WhatIf:$WhatIf -RealRunText "creates the people";  if ($null -eq $mode) { return };  $WhatIf = $mode
+function Get-RunMode {
+    param(                                                                              # the settings this helper takes:
+        [switch]$WhatIf,                                                           # the script's -WhatIf
+        [string]$RealRunText = "changes the records"                                # wording for option 2, e.g. "creates the people", "closes the cases"
+    )
+    if ($WhatIf) { return $true }                                                  # -WhatIf typed -> dry run, no question
+    Write-Host "Which run?" -ForegroundColor Cyan                                  # the menu
+    Write-Host "  1) Dry run   (shows what would happen, changes nothing)"              # option 1
+    Write-Host "  2) Real run  ($RealRunText)"                                          # option 2, worded by the calling script
+    $answer = (Read-Host "Enter 1-2").Trim()                                       # wait for the answer
+    if ($answer -eq "1") { return $true }                                          # 1 = dry run
+    if ($answer -eq "2") { return $false }                                         # 2 = real run
+    Write-Host "'$answer' is not 1 or 2 - nothing done." -ForegroundColor Red     # anything else = stop
+    return $null                                                                        # give back nothing (the script then stops)
+}
+
+
+# ----- 3. DRY RUN NOTICE, OR REAL-RUN SUMMARY + "Type YES" -----
+# Gives back $true to carry on, $false if the person didn't type YES.
+#   if (-not (Confirm-Run -WhatIf:$WhatIf -Action "CREATE people" -Summary ([ordered]@{ Environment = "..."; Spreadsheet = "..." }))) { return }
+function Confirm-Run {
+    param(                                                                              # the settings this helper takes:
+        [switch]$WhatIf,                                                           # dry run?
+        [Parameter(Mandatory)] [string]$Action,                                    # e.g. "CREATE people", "CLOSE cases"
+        [System.Collections.IDictionary]$Summary = @{},                            # the lines to show, label -> value (use [ordered]@{} to keep the order)
+        [string]$DryRunText = "DRY RUN - nothing will be created."                 # the dry-run line
+    )
+    if ($WhatIf) { Write-Host $DryRunText -ForegroundColor Yellow; return $true }  # dry run -> just say so and carry on
+    Write-Host ""                                                                       # a blank line before the summary
+    Write-Host "About to $Action for real:" -ForegroundColor Yellow                # real run -> show what is about to happen
+    foreach ($label in $Summary.Keys) {                                            # one line per summary item, labels lined up
+        Write-Host ("  {0,-12}: {1}" -f $label, $Summary[$label]) -ForegroundColor Yellow # e.g. '  Environment : Stage   https://...'
+    }
+    if ((Read-Host "Type YES to continue").Trim() -cne "YES") {                    # only YES in capitals continues
+        Write-Host "Cancelled - nothing done." -ForegroundColor Cyan                    # anything but YES -> say so...
+        return $false                                                                   # ...and give back $false (the script then stops)
+    }
+    return $true                                                                        # YES typed -> carry on
+}
+
+
+# ----- 4. THE MOST USEFUL ERROR MESSAGE -----
+# ArkCase's own message if there is one, otherwise PowerShell's.
+#   catch { Write-Host "FAILED: $(Get-ErrorText $_)" }
+function Get-ErrorText {
+    param($ErrorRecord)                                                            # the error that was caught ($_ inside catch)
+    if ($ErrorRecord.ErrorDetails -and $ErrorRecord.ErrorDetails.Message) { return $ErrorRecord.ErrorDetails.Message }   # ArkCase's explanation
+    return $ErrorRecord.Exception.Message                                          # PowerShell's description
+}
+
+
+# ----- 5. TIDY A NAME OR TITLE FOR COMPARING -----
+# Single spaces, no outer spaces, lower case: "Roy  Sen " -> "roy sen". Used for every duplicate check.
+function Get-NameKey {
+    param([string]$Name)                                                                # the text to tidy
+    return (([string]$Name) -replace '\s+', ' ').Trim().ToLower()                       # single spaces, no outer spaces, lower case
+}
+
+
+# ----- 6. READ A COLUMN EVEN IF ITS HEADER IS WRITTEN SLIGHTLY DIFFERENTLY -----
+# Spaces, brackets and capitals in the header are ignored, so "Case  Subtype" and "case subtype" both match.
+# Gives back the cell's text, or "" if no column matches.
+#   $subtype = Get-RowValue -Row $row -ColumnName "Case Subtype"
+function Get-RowValue {
+    param($Row, [string]$ColumnName)                                               # one CSV row, and the header wanted
+    $wanted = ($ColumnName -replace '[^A-Za-z0-9]', '').ToLower()                  # letters and digits only, lower case
+    foreach ($p in $Row.PSObject.Properties) {                                     # every column of the row...
+        if (($p.Name -replace '[^A-Za-z0-9]', '').ToLower() -eq $wanted) { return [string]$p.Value }   # ...the matching one -> its value
+    }
+    return ""                                                                      # no column matched
+}
+
+
+# ----- 7. ASK FOR A CSV FILE, CHECK IT, READ IT -----
+# Asks for the file. Type just a name (e.g. Cases.csv) to use the file in -Folder,
+# or a full path (e.g. C:\Data\Cases.csv) to use a file anywhere. Quotes around it are fine.
+# -Path skips the question (used when the script was run with -CsvPath).
+# Gives back @{ Path = full path; Rows = the rows }, or nothing if the file isn't there.
+#   $csv = Read-CsvFromFolder -Folder $rootPath;  if (-not $csv) { return }
+function Read-CsvFromFolder {
+    param(                                                                              # the settings this helper takes:
+        [Parameter(Mandatory)] [string]$Folder,                                    # the folder used when only a name is typed
+        [string]$Path = ""                                                         # a path given in advance -> don't ask
+    )
+    $name = if ($Path) { $Path } else { (Read-Host "Enter the csvfile name with extension (or its full path)") }   # ask, unless a path was given
+    $name = $name.Trim().Trim('"').Trim("'")                                       # remove spaces and quotes around it ("Copy as path" adds quotes)
+    if (-not $name) { Write-Host "No file name given - nothing done." -ForegroundColor Red; return $null } # nothing typed -> say so and give back nothing
+    $path = if ([System.IO.Path]::IsPathRooted($name)) { $name } else { Join-Path $Folder $name }   # full path typed -> use it; name only -> look in the folder
+    if (-not (Test-Path -LiteralPath $path -PathType Leaf)) {                      # no such file -> say so
+        Write-Host "The file $path was not found" -ForegroundColor Red                  # say which file wasn't found...
+        return $null                                                                    # ...and give back nothing (the script then stops)
+    }
+    Write-Host "Reading data from $path..." -ForegroundColor Cyan                       # show which file is being read
+    $rows = @(Import-Csv -LiteralPath $path -Encoding UTF8)                        # every row (UTF8 keeps accents)
+    Write-Host "Found $($rows.Count) row(s)." -ForegroundColor Cyan                     # how many rows
+    return [pscustomobject]@{ Path = $path; Rows = $rows }                              # give back the full path and the rows
+}
+
+Export-ModuleMember -Function Start-BriefcaseScript, Get-RunMode, Confirm-Run, Get-ErrorText, Get-NameKey, Get-RowValue, Read-CsvFromFolder # the helpers a script can use after Import-Module
