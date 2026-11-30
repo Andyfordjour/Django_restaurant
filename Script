@@ -1,1 +1,151 @@
+# =====================================================================
+# FOLDER MIGRATION - ArkCase API calls  (paste at the end of Functions.psm1)
+#
+# Used by MigrateFolders.ps1. Work for both modules:
+#   -ObjectType "CASE_FILE"  = case files
+#   -ObjectType "COMPLAINT"  = matters
+# Like the other functions here, they use the module's $BaseUrl and $Headers.
+# (Get-AllCases, for case files, is already in the CASE MIGRATION section.)
+# =====================================================================
+
+Add-Type -AssemblyName System.Net.Http                                             # needed for the file upload (uploadPart)
+
+
+# Every matter in ArkCase, 500 at a time. Each has "object_id_s" = ID and its title in "title_parseable".
+function Get-AllMatters {
+    $all = New-Object System.Collections.Generic.List[object]                      # the matters found so far
+    $start = 0                                                                     # where the next page starts
+    do {
+        $Url = "$BaseUrl/api/latest/plugin/search/COMPLAINT?start=$start&n=500"   # one page of up to 500 matters
+        $response = Invoke-RestMethod -Uri $Url -Method Get -Headers $Headers -ErrorAction Stop
+        $docs = @($response.response.docs)                                         # the matters on this page
+        foreach ($d in $docs) { $all.Add($d) }                                     # add them to the list
+        $total = [int]$response.response.numFound                                  # how many there are in total
+        $start += 500                                                              # next page
+    } while ($docs.Count -gt 0 -and $start -lt $total)                             # until every page is read
+    return ,$all                                                                   # the whole list
+}
+
+
+# The ID of a case's or matter's main (root) folder.
+#   $rootId = Get-RootFolderId -ObjectType CASE_FILE -ObjectId 288
+function Get-RootFolderId {
+    param(
+        [Parameter(Mandatory)] [string]$ObjectType,                                # CASE_FILE or COMPLAINT
+        [Parameter(Mandatory)] [long]$ObjectId                                     # the case or matter ID
+    )
+    $Url = "$BaseUrl/api/v1/service/ecm/folder/$ObjectType/$ObjectId"              # the record's main folder
+    $root = Invoke-RestMethod -Uri $Url -Method Get -Headers $Headers -ErrorAction Stop
+    return [long]$root.folderId                                                    # its folder ID
+}
+
+
+# What is already inside one folder: its subfolders and its files.
+# Gives back @{ Folders = @{ "name" = folderId }; Files = list of file names }.
+# Names are compared in lower case, so "Reports" and "reports" count as the same.
+function Get-FolderContents {
+    param(
+        [Parameter(Mandatory)] [string]$ObjectType,                                # CASE_FILE or COMPLAINT
+        [Parameter(Mandatory)] [long]$ObjectId,                                    # the case or matter ID
+        [Parameter(Mandatory)] [long]$FolderId                                     # the folder to look inside
+    )
+    $folders = @{}                                                                 # subfolder name -> its folder ID
+    $files   = New-Object System.Collections.Generic.List[string]                  # file names already there
+    $start = 0                                                                     # where the next page starts
+    do {
+        $Url = "$BaseUrl/api/v1/service/ecm/folder/$ObjectType/$ObjectId/${FolderId}?start=$start&n=500"   # one page of the folder's contents
+        $response = Invoke-RestMethod -Uri $Url -Method Get -Headers $Headers -ErrorAction Stop
+        $children = @($response.children)                                          # the items on this page
+        foreach ($c in $children) {
+            $name = ([string]$c.name).Trim().ToLower()                             # the item's name, lower case
+            if ([string]$c.objectType -match 'folder') { $folders[$name] = [long]$c.objectId }   # a subfolder -> remember its ID
+            else {                                                                 # a file -> remember its name...
+                $files.Add($name)
+                if ($c.ext) {                                                      # ...and its name with the extension, in case ArkCase stores them apart
+                    $ext = ([string]$c.ext).Trim().ToLower().TrimStart('.')
+                    $files.Add("$name.$ext")
+                }
+            }
+        }
+        $total = [int]$response.totalChildren                                      # how many items in total
+        $start += 500                                                              # next page
+    } while ($children.Count -gt 0 -and $start -lt $total)                         # until every page is read
+    return @{ Folders = $folders; Files = $files }
+}
+
+
+# Create one folder inside a parent folder. Gives back the new folder's ID.
+#   PUT /api/v1/service/ecm/folder/{parentFolderId}/{folderName}
+function New-EcmFolder {
+    param(
+        [Parameter(Mandatory)] [long]$ParentFolderId,                              # the folder to create it in
+        [Parameter(Mandatory)] [string]$FolderName                                 # the new folder's name
+    )
+    $name   = [Uri]::EscapeDataString($FolderName)                                 # make the name safe for a web address
+    $Url    = "$BaseUrl/api/v1/service/ecm/folder/$ParentFolderId/$name"
+    $folder = Invoke-RestMethod -Uri $Url -Method Put -Headers $Headers -ErrorAction Stop
+    return [long]$folder.id                                                        # the new folder's ID
+}
+
+
+# Upload one file into a folder (3 steps: beginUpload, uploadPart for each piece, completeUpload).
+#   Send-FileToFolder -ObjectType CASE_FILE -ObjectId 288 -FolderId 1234 -File (Get-Item "C:\x\report.pdf")
+function Send-FileToFolder {
+    param(
+        [Parameter(Mandatory)] [string]$ObjectType,                                # CASE_FILE or COMPLAINT
+        [Parameter(Mandatory)] [long]$ObjectId,                                    # the case or matter ID
+        [Parameter(Mandatory)] [long]$FolderId,                                    # the folder to put it in
+        [Parameter(Mandatory)] $File                                               # the file (from Get-Item / Get-ChildItem)
+    )
+    # Step 1: beginUpload -> an upload ID + ArkCase's plan (how many pieces, how big)
+    $name  = [Uri]::EscapeDataString($File.Name)
+    $Url   = "$BaseUrl/api/v1/service/ecm/beginUpload?fileName=$name&fileSize=$($File.Length)&folderId=$FolderId&parentObjectId=$ObjectId&parentObjectType=$ObjectType"
+    $begin = Invoke-RestMethod -Uri $Url -Method Get -Headers $Headers -ErrorAction Stop
+
+    $uploadId = [Uri]::EscapeDataString($begin.uploadId)                           # the upload ID, made safe for a web address (it can contain #)
+    $numParts = [int]$begin.acmUploadPlan.numParts                                 # how many pieces
+    $partSize = [long]$begin.acmUploadPlan.partSize                                # how big each piece is
+    if ($numParts -lt 1) { $numParts = 1 }                                         # no plan -> one piece
+    if ($partSize -le 0) { $partSize = $File.Length }                              # no size -> the whole file
+
+    # Step 2: uploadPart, once per piece (sent as a form, so it uses HttpClient)
+    $client = New-Object System.Net.Http.HttpClient                                # the sender for the pieces
+    $client.DefaultRequestHeaders.Add("Authorization", $Headers["Authorization"])  # the same token as every other call
+    $client.Timeout = [TimeSpan]::FromMinutes(30)                                  # allow time for bigger files
+    $stream = [System.IO.File]::OpenRead($File.FullName)                           # open the file for reading
+    try {
+        for ($part = 1; $part -le $numParts; $part++) {
+            $size   = [int][Math]::Min($partSize, $File.Length - $stream.Position) # this piece's size
+            $buffer = New-Object byte[] $size                                      # room for it
+            [void]$stream.Read($buffer, 0, $size)                                  # read it
+
+            $form     = New-Object System.Net.Http.MultipartFormDataContent        # a form...
+            $fileData = New-Object System.Net.Http.ByteArrayContent(,$buffer)      # ...holding the piece...
+            $form.Add($fileData, '"partOfFile"', '"' + $File.Name + '"')           # ...under "partOfFile" (quotes needed by the Java server)
+
+            $Url  = "$BaseUrl/api/v1/service/ecm/uploadPart?uploadId=$uploadId&partNumber=$part&folderId=$FolderId&partSize=$size"
+            $resp = $client.PutAsync($Url, $form).Result                           # send the piece
+            if (-not $resp.IsSuccessStatusCode) {                                  # refused -> stop this file, never "complete" a broken one
+                throw "uploadPart $part of $numParts failed: $([int]$resp.StatusCode) $($resp.Content.ReadAsStringAsync().Result)"
+            }
+        }
+    }
+    finally {
+        $stream.Dispose()                                                          # always release the file...
+        $client.Dispose()                                                          # ...and the sender
+    }
+
+    # Step 3: completeUpload -> ArkCase saves the file in the folder
+    $body = @{
+        uploadId         = $begin.uploadId                                         # the upload from step 1
+        fileName         = $File.Name                                              # the file's name
+        originalFileName = $File.Name
+        parentObjectId   = $ObjectId                                               # the case or matter
+        parentObjectType = $ObjectType                                             # CASE_FILE or COMPLAINT
+        targetFolderId   = $FolderId                                               # the folder
+    } | ConvertTo-Json
+    $Url = "$BaseUrl/api/v1/service/ecm/completeUpload"
+    Invoke-RestMethod -Uri $Url -Method Post -Headers $Headers -ErrorAction Stop `
+        -Body ([System.Text.Encoding]::UTF8.GetBytes($body)) -ContentType "application/json; charset=utf-8" | Out-Null   # save it (UTF-8, so accented names survive)
+}
 
