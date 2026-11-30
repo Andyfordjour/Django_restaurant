@@ -1,18 +1,18 @@
 # =====================================================================
-# ADD ORGANIZATIONS TO BRIEFCASE FROM A CSV
+# ADD PEOPLE TO BRIEFCASE FROM A CSV
 #
 # HOW TO RUN
-#   .\AddOrganizations.ps1
+#   .\AddPeopleIntoBriefcaseViaCSV.ps1
 #     asks: which environment, 1) dry run or 2) real run, then the CSV name
 #     a real run shows a summary and only starts when you type YES
-#   Dry run without the question:  .\AddOrganizations.ps1 -WhatIf
+#   Dry run without the question:  .\AddPeopleIntoBriefcaseViaCSV.ps1 -WhatIf
 #              (reads the CSV and Briefcase, shows what WOULD be created, but creates nothing)
 #
-# CSV columns: OrganizationName, OrganizationType
-# Uses from Functions.psm1: GetOrganizationFromBriefcase (the duplicate check), AddOrganization
+# CSV columns: givenName, familyName
+# Uses from Functions.psm1: GetPersonFromBriefcase (the duplicate check), AddPerson (creates a person)
 # =====================================================================
 param(
-    [switch]$WhatIf                                                                     # type -WhatIf for a dry run (no question asked)
+    [switch]$WhatIf                                                                # type -WhatIf for a dry run (no question asked)
 )
 
 # --- SETUP (shared helpers: ScriptHelpers.ps1) ---
@@ -20,116 +20,101 @@ param(
 $EnvName = Start-BriefcaseScript -ModulePath "V:\CLS\Bureaus\EESStaff\_scripts\_Briefcase\TestingEnvironment\Functions.psm1"   # secure connection + Functions.psm1 + Stage/Prod menu
 if (-not $EnvName) { return }                                                      # something went wrong -> stop (the reason is shown)
 
-$mode = Get-RunMode -WhatIf:$WhatIf -RealRunText "creates the organizations"             # dry run or real run? (asks only without -WhatIf)
+$mode = Get-RunMode -WhatIf:$WhatIf -RealRunText "creates the people"             # dry run or real run? (asks only without -WhatIf)
 if ($null -eq $mode) { return }                                                    # not 1 or 2 -> stop
 $WhatIf = $mode                                                                         # store the answer: $true = dry run, $false = real run
 
 # --- ASK FOR THE CSV FILE, CHECK IT EXISTS, READ IT ---
 $csv = Read-CsvFromFolder -Folder "V:\CLS\Bureaus\EESStaff\_scripts\_Briefcase\TestingEnvironment"   # asks for the file name, checks it, reads it
 if (-not $csv) { return }                                                          # file not found -> stop
-$sourceFile = $csv.Path                                                              # the full path
-$OrganizationsList = $csv.Rows                                                              # every row of the CSV
+$CsvPath = $csv.Path                                                              # the full path
+$PeopleList = $csv.Rows                                                              # every row of the CSV
 
-if (-not (Confirm-Run -WhatIf:$WhatIf -Action "CREATE organizations" -Summary ([ordered]@{   # dry run notice, or summary + YES
+if (-not (Confirm-Run -WhatIf:$WhatIf -Action "CREATE people" -Summary ([ordered]@{   # dry run notice, or summary + YES
         Environment = "$EnvName   $Global:StageUrl"                                     # summary line: which environment and server
-        Spreadsheet = "$sourceFile ($($OrganizationsList.Count) rows)" }))) { return }  # summary line: which file and how many rows (not YES -> stop)
+        Spreadsheet = "$CsvPath ($($PeopleList.Count) rows)" }))) { return }            # summary line: which file and how many rows (not YES -> stop)
 
-# 3.b Collect the rows that fail
-$FailedOrganization = New-Object System.Collections.Generic.List[string]
-
-# Step 1 - DUPLICATE CHECK: load every organization already in Briefcase
-# Names are compared without caring about capitals or extra spaces,
-# so "Vape Nation LLC" and "vape  nation llc" count as the same organization.
+# --- DUPLICATE CHECK: load every person already in Briefcase ---
 # (Get-NameKey and Get-ErrorText are in ScriptHelpers.ps1)
-Write-Host "Loading existing organizations from Briefcase..." -ForegroundColor Cyan
-$existing = @{}      # name key -> list of EVERY organization ID with that name (2 or more = duplicate in Briefcase)
+Write-Host "Loading existing people from Briefcase..." -ForegroundColor Cyan
+$existing = @{}                                                                    # name -> list of EVERY person ID with that name
 try {                                                                                   # anything inside 'try' that fails goes to 'catch' below
-    $allOrgs = @(GetOrganizationFromBriefcase)      # every organization in Briefcase (up to 500), duplicates included
-    foreach ($o in $allOrgs) {                                                          # go through the organizations one at a time
-        $k = Get-NameKey $o.name                                                        # their tidied name (single spaces, lower case)
-        if ($existing.ContainsKey($k)) { $existing[$k] += [string]$o.object_id_s }    # name seen before - add this ID to its list
-        else                           { $existing[$k] = @([string]$o.object_id_s) }  # first time this name is seen
+    $allPeople = @(GetPersonFromBriefcase)                                         # every person in Briefcase (up to 500), duplicates included
+    foreach ($p in $allPeople) {                                                   # go through them one at a time
+        $k = Get-NameKey $p.name                                                   # their tidied name
+        if ($existing.ContainsKey($k)) { $existing[$k] += [string]$p.object_id_s }    # name seen before -> add this ID to its list
+        else                           { $existing[$k] = @([string]$p.object_id_s) }  # first time this name is seen -> start a list
     }
 }
-catch {                                                                                 # loading failed...
-    # Without this list the script can't tell what already exists, so it stops rather than risk duplicates
-    $msg = Get-ErrorText $_
-    Write-Host "Could not load existing organizations: $msg" -ForegroundColor Red       # ...show why
-    return                                                                              # ...and stop, rather than risk duplicates
+catch {                                                                            # loading failed...
+    $msg = Get-ErrorText $_                                                         # ...Briefcase's reason (or PowerShell's)
+    Write-Host "Could not load existing people: $msg" -ForegroundColor Red        # ...show it
+    return                                                                         # ...and stop, rather than risk duplicates
 }
-Write-Host "Found $($allOrgs.Count) existing organization(s)." -ForegroundColor Cyan    # how many organizations Briefcase has
+Write-Host "Found $($allPeople.Count) existing person(s)." -ForegroundColor Cyan  # how many people Briefcase has
 
-# 4. Loop through each organization and send the API request
-$row     = 1   # row number (row 1 is the header)
-$created = 0   # how many were created (or would be, in a dry run)
-$skipped = 0   # how many already existed
-$duplicates = New-Object System.Collections.Generic.List[string]   # CSV names found 2 or more times in Briefcase
+$created    = 0                                                                    # how many were created (or would be)
+$skipped    = 0                                                                    # how many already existed
+$duplicates = New-Object System.Collections.Generic.List[string]                   # CSV names found 2 or more times in Briefcase
+$failures   = New-Object System.Collections.Generic.List[string]                   # rows that were skipped or failed, with the reason
+$row        = 1                                                                    # row number (row 1 is the header)
 
-foreach ($Organization in $OrganizationsList) {                                         # go through the CSV one row at a time
-    $row++                                                                              # this row's number in the CSV (row 1 is the header)
+# --- 4. GO THROUGH THE CSV ONE ROW AT A TIME ---
+foreach ($Person in $PeopleList) {
+    $row++                                                                         # this row's number in the CSV
 
-    # Skip the row if the name or type is empty
-    if ([string]::IsNullOrWhiteSpace($Organization.OrganizationName) -or [string]::IsNullOrWhiteSpace($Organization.OrganizationType)) {
-        $FailedOrganization.Add("Row ${row}: SKIPPED (missing OrganizationName or OrganizationType)") # note it for the summary
-        Write-Warning "Row ${row}: skipping - missing OrganizationName or OrganizationType." # warn
-        continue                                                                        # go to the next row
+    if ([string]::IsNullOrWhiteSpace($Person.givenName) -or [string]::IsNullOrWhiteSpace($Person.familyName)) {   # a name is missing...
+        $failures.Add("Row ${row}: SKIPPED (missing givenName or familyName)")    # ...note it for the summary
+        Write-Warning "Row ${row}: skipping - missing givenName or familyName."   # ...warn
+        continue                                                                   # ...and go to the next row
     }
 
-    # The name and type for this row
-    $orgName = ([string]$Organization.OrganizationName).Trim()
-    $orgType = ([string]$Organization.OrganizationType).Trim()                          # the type, no outer spaces
+    $given  = ([string]$Person.givenName).Trim()                                   # first name, no outer spaces
+    $family = ([string]$Person.familyName).Trim()                                  # last name, no outer spaces
 
-    # Step 2 - Is this name already in Briefcase (or added earlier in this run)?
-    #   2 or more matches -> DUPLICATE printout, not created
-    #   1 match           -> already exists, not created
-    #   no match          -> create it (below)
-    $key = Get-NameKey $orgName
-    if ($existing.ContainsKey($key)) {                                                  # this name is already in Briefcase (or was added this run)
-        $ids = @($existing[$key])                                                       # every ID with that name
-        if ($ids.Count -ge 2) {                                                         # 2 or more -> DUPLICATE
-            Write-Host "Row ${row}: DUPLICATE - $orgName is in Briefcase $($ids.Count) times (IDs $($ids -join ', ')) - not created" -ForegroundColor Magenta # magenta = a name to clean up in Briefcase
-            $duplicates.Add("Row ${row}: $orgName - $($ids.Count) times (IDs $($ids -join ', '))") # note it for the summary
+    $key = Get-NameKey "$given $family"                                            # the tidied full name
+    if ($existing.ContainsKey($key)) {                                             # this name is already in Briefcase (or was added this run)
+        $ids = @($existing[$key])                                                  # every ID with that name
+        if ($ids.Count -ge 2) {                                                    # 2 or more -> DUPLICATE, not created
+            Write-Host "Row ${row}: DUPLICATE - $given $family is in Briefcase $($ids.Count) times (IDs $($ids -join ', ')) - not created" -ForegroundColor Magenta # magenta = a name to clean up in Briefcase
+            $duplicates.Add("Row ${row}: $given $family - $($ids.Count) times (IDs $($ids -join ', '))")   # note it for the summary
         }
-        else {                                                                          # exactly 1 -> already exists
-            Write-Host "Row ${row}: $orgName already exists (ID $($ids[0])) - skipped" -ForegroundColor DarkGray # grey = nothing to do
-            $skipped++                                                                  # count it
+        else {                                                                     # exactly 1 -> already exists, not created
+            Write-Host "Row ${row}: $given $family already exists (ID $($ids[0])) - skipped" -ForegroundColor DarkGray # grey = nothing to do
+            $skipped++                                                             # count it
         }
-        continue                                                                        # either way, go to the next row
+        continue                                                                   # either way, go to the next row
     }
 
-    # Dry run: only say what would happen, then move on to the next row
-    if ($WhatIf) {
-        Write-Host "Row ${row}: $orgName (type $orgType) - would create" -ForegroundColor Yellow # yellow = this would be a new organization
-        $created++                                                                      # count it
-        $existing[$key] = @("(new)")   # so a repeat later in the CSV shows as "already exists", like a real run
-        continue                                                                        # go to the next row
+    if ($WhatIf) {                                                                 # dry run -> only say what would happen
+        Write-Host "Row ${row}: $given $family - would create" -ForegroundColor Yellow  # yellow = this would be a new person
+        $created++                                                                 # count it
+        $existing[$key] = @("(new)")                                               # so a repeat later in the CSV shows as "already exists"
+        continue                                                                   # go to the next row
     }
 
-    Write-Host "Row ${row}: creating organization $orgName as type $orgType..." -NoNewline # real run -> create it (the result goes on the same line)
+    Write-Host "Row ${row}: creating $given $family... " -NoNewline                # real run -> create the person
 
-    try {                                                                               # if AddOrganization fails, 'catch' below takes over
-        # Send the request to Briefcase
-        $Response = AddOrganization -orgName $orgName -orgType $orgType
-        Write-Host " [SUCCESS] (ID: $($Response.organizationId))" -ForegroundColor Green # show the new organization's ID
-        $created++                                                                      # count it
-
-        # Step 3 - Remember the new name, so a repeat later in the CSV is also skipped
-        $existing[$key] = @([string]$Response.organizationId)
+    try {                                                                               # if AddPerson fails, 'catch' below takes over
+        $Response = AddPerson -firstName $given -lastName $family -ErrorAction Stop   # create them (AddPerson is in Functions.psm1; a failure goes to catch)
+        Write-Host "[SUCCESS] (ID: $($Response.id))" -ForegroundColor Green       # show the new person's ID
+        $created++                                                                 # count it
+        $existing[$key] = @([string]$Response.id)                                  # remember them, so a repeat later in the CSV isn't created again
     }
-    catch {                                                                             # creating failed...
+    catch {                                                                        # creating failed...
         $msg = Get-ErrorText $_                                                         # ...Briefcase's reason (or PowerShell's)
-        Write-Host " [FAILED] $msg" -ForegroundColor Red                                # ...show it
-        $FailedOrganization.Add("Row ${row}: $orgName ($orgType) - $msg")               # ...note it for the summary, and carry on
+        Write-Host "[FAILED] $msg" -ForegroundColor Red                           # ...show it
+        $failures.Add("Row ${row}: $given $family - $msg")                         # ...note it for the summary, and carry on
     }
 }
 
-# Summary
+# --- SUMMARY ---
 Write-Host ""
-$createdLabel = if ($WhatIf) { "Would create" } else { "Created" }                      # the wording depends on the run
-Write-Host "Process complete! ${createdLabel}: $created   Already existed: $skipped   Duplicates: $($duplicates.Count)   Problems: $($FailedOrganization.Count)" -ForegroundColor Cyan # the totals
-if ($duplicates.Count -gt 0) {                                                          # any duplicates -> list them
+$createdLabel = if ($WhatIf) { "Would create" } else { "Created" }                # the wording depends on the run
+Write-Host "Process complete! ${createdLabel}: $created   Already existed: $skipped   Duplicates: $($duplicates.Count)   Problems: $($failures.Count)" -ForegroundColor Cyan   # the totals
+if ($duplicates.Count -gt 0) {                                                     # any duplicates -> list them
     Write-Host "Duplicates in Briefcase (not created - clean these up in Briefcase):" -ForegroundColor Magenta # heading for the duplicate list
-    $duplicates | ForEach-Object { Write-Host "  $_" -ForegroundColor Magenta }         # one line each
+    $duplicates | ForEach-Object { Write-Host "  $_" -ForegroundColor Magenta }   # one line each
 }
-$FailedOrganization | ForEach-Object { Write-Host "  $_" -ForegroundColor Yellow }      # list each problem row
-if ($WhatIf) { Write-Host "DRY RUN - nothing was created. Run again without -WhatIf to create them." -ForegroundColor Yellow } # reminder after a dry run
+$failures | ForEach-Object { Write-Host "  $_" -ForegroundColor Yellow }          # list each problem row
+if ($WhatIf) { Write-Host "DRY RUN - nothing was created. Run again without -WhatIf to create them." -ForegroundColor Yellow }   # reminder after a dry run
