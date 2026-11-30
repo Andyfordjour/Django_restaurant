@@ -1,812 +1,142 @@
 # =====================================================================
-# CreateCasesFromCsv.ps1   (this is the file you run)
+# CloseCasesFromCsv.ps1
 #
 # WHAT IT DOES
-#   Reads the migration spreadsheet and creates one ArkCase case for each row.
-#   For each case it also:
-#     - adds the Subject and the Originating Source (a person or an organization)
-#     - adds the Partner Agency (an organization), if the row has one
-#     - assigns the case to the Lead Investigator
-#     - adds the Participating Investigators as case participants (type "investigator")
-#   People and organizations that don't exist in ArkCase yet are created.
+#   Loads every case from ArkCase and matches them to the spreadsheet by Case Title
+#   (the same CSV as CreateCasesFromCsv.ps1). For every row whose Status is "Closed", the matching
+#   case is changed to CLOSED with the row's Case Resolution (optional - blank is allowed) - the same call the
+#   "Change Case Status" screen makes.
+#     - title found once        -> checked, and closed if it isn't already
+#     - title found 2+ times    -> DUPLICATE (magenta), not closed - fix it in ArkCase first
+#     - title not in ArkCase    -> skipped (yellow)
 #
-# FILES
-#   CreateCasesFromCsv.ps1  the migration rules and the main part (this file)
-#   Functions.psm1          the ArkCase API calls (the "CASE MIGRATION" section at its end)
-#
-# WHERE TO FIND WHAT   (tip: Ctrl+Shift+O lists every function; F12 on a name jumps to it)
-#   Question                            Look at (this file)                 Which calls (Functions.psm1)
-#   ---------------------------------   ---------------------------------   ----------------------------
-#   Load people / orgs / users          "Download people..." block          Get-AllPersons, Get-AllOrganizations,
-#                                         in the MAIN PART                    Get-AllUserLogins
-#   Find or create a person             Resolve-Person (uses Find-PersonId)   New-Person
-#   Find or create an organization      Resolve-Organization                  New-Organization
-#                                         (uses Find-OrganizationId)
-#   Person or organization?             Get-PartyType
-#   Which one to resolve (Subj/Source)  Resolve-Party
-#   Organization type rules             Get-OrganizationType, $AllowedOrgTypes
-#   Case description text               Get-CaseDetails
-#   Name -> login (assignee)            ConvertTo-Login
-#   Active / disabled user              Test-UserActive
-#   Read an oddly-named column          Get-RowValue
-#   Spreadsheet date -> ArkCase date    ConvertTo-ArkDate
-#   Create the case                     STEP 3 in the MAIN PART               New-CaseFile
-#   Person AND org given (org wins)     Get-PartyType; set-aside person -> People section in STEP 2/3
-#   Several Partner Agencies            STEP 2 (split on -PartnerSeparator)
-#   Subject / Source / Partner links    STEP 4 in the MAIN PART               Add-CaseLink
-#   Assign the case                     STEP 5 in the MAIN PART               Set-CaseAssignee
-#   Participating Investigators         STEP 5b in the MAIN PART              Add-CaseParticipants
-#   Skip cases already in ArkCase       "Already in ArkCase?" check in the MAIN PART   Get-AllCases, Test-CaseExists
-#   Results log                         STEP 6 and $LogColumns in the MAIN PART
-#   Settings (defaults, paths)          param(...) at the top
-#
-# BEFORE YOU RUN IT
-#   - Save the spreadsheet from Excel as "CSV UTF-8".
-#   - Every Case Title must be different (the script uses it to recognise each row).
-#   - Only rows whose Case Type is in -MigrateCaseTypes (default: DOHInvestigation) are migrated.
-#     To leave a row out, give it another Case Type (or remove it from the sheet).
-#   - Subject and Source: a person OR an organization. If BOTH are filled in, the organization is
-#     used and the person is added to the case's People section instead (see -SubjectPersonType).
-#   - Partner Agency can hold several organizations separated by commas (see -PartnerSeparator).
-#   - Participating Investigator can hold several people separated by commas (see -ParticipantSeparator),
-#     written as "First Last" or as a login (first.last@its.ny.gov).
-#   - Subject / Source / Partner Agency "(Organization Type)" columns: Government, Corporation,
-#     Non-profit or Unknown. Blank (or anything else) = Unknown.
+# NOTE ON APPROVAL
+#   By default the case is CLOSED directly - no approval (tested on Stage: changeCaseStatusFlow = false).
+#   -UseApprovalFlow $true does what the screen does instead: the case goes to "IN APPROVAL"
+#   and waits for the approver (-ApproverLogin) to approve it.
 #
 # HOW TO RUN IT
-#   .\CreateCasesFromCsv.ps1
-#     asks: 1) which environment (Stage / Prod)  2) dry run or real run
-#     a real run shows a summary and only starts when you type YES
-#   No questions:  .\CreateCasesFromCsv.ps1 -Environment Stage -WhatIf
+#   .\CloseCasesFromCsv.ps1                                   asks: environment, dry/real run
+#   .\CloseCasesFromCsv.ps1 -Environment Stage -WhatIf        no questions, dry run
 #
 # RESULTS
-#   Every row is written to the log for that environment (CaseMigrationLog_Stage.csv /
-#   CaseMigrationLog_Prod.csv) as soon as it finishes.
-#   It is safe to run the script again: a row whose Case Title already exists in ArkCase is
-#   skipped (checked against ArkCase itself, not just the log), and a row that stopped halfway
-#   only finishes what's missing (nothing is created twice).
-#
-# HOW TO READ THE COMMENTS
-#   Every line (or small group of lines) of code has a comment ABOVE it saying what it does.
-#   Comments start with # - PowerShell ignores them, they are only for people.
+#   CaseCloseLog_<environment>.csv - one line per row, as a record only.
+#   Reruns are decided by ArkCase, not the log: a case that is already CLOSED (or IN APPROVAL)
+#   in ArkCase is skipped; anything else marked Closed in the sheet is closed.
 # =====================================================================
-
-# ----- Settings you can change when running the script -----
-# param(...) lists the settings. Each one has a default value after the "=".
-# To change one for a single run, type it after the script name, e.g.  .\CreateCasesFromCsv.ps1 -DefaultCaseType "Other"
 param(
-    # The module that holds the ArkCase API calls (and $Global:StageUrl / $Global:Token)
-    [string]$ModulePath = "V:\CLS\Bureaus\EESStaff\_scripts\_Briefcase\TestingEnvironment\Functions.psm1",
-
-    # Where the spreadsheet (CSV) is
-    # Leave empty and the script asks (a file name in the Functions.psm1 folder, or a full path)
-    [string]$CsvPath = "",
-
-    # Which environment: Stage or Prod. Leave empty and the script asks.
-    [string]$Environment = "",
-
-    # Where the results logs are saved - one per environment: CaseMigrationLog_Stage.csv, CaseMigrationLog_Prod.csv
-    # (separate logs, so a row finished in Stage is NOT skipped in Prod)
-    [string]$LogFolder = "V:\CLS\Bureaus\EESStaff\_scripts\_Briefcase\TestingEnvironment",
-
-    # The column that tells rows apart (must be unique for every row)
-    [string]$KeyColumn = "Case Title",
-
-    # Case Type to use when that column is empty
-    [string]$DefaultCaseType = "DOHInvestigation",
-    # Only rows with one of these Case Types are migrated; any other type is skipped (grey).
-    # A blank Case Type counts as $DefaultCaseType. Several: -MigrateCaseTypes "DOHInvestigation","Other"
-    [string[]]$MigrateCaseTypes = @("DOHInvestigation"),
-    # Used when the Jurisdiction cell is empty
-    [string]$DefaultJurisdiction = "Unknown",
-    # Used when the Received Date cell is empty (Received Date is mandatory in ArkCase)
-    [string]$DefaultReceivedDate = "1/1/2001",
-
-    # Type given to NEW organizations when the sheet's type cell is blank or not a valid option
-    [string]$OrganizationType = "Unknown",
-
-    # Optional originator person for EVERY case (the Source is no longer used as originator).
-    # Person IDs are different in each environment. 0 = no originator.
-    [long]$StageOriginatorPersonId = 0,
-    [long]$ProdOriginatorPersonId  = 0,                                                     # originator ID for Prod (0 = none)
-
-    # When Subject / Source has BOTH an organization and a person, the person goes to the case's
-    # People section with this type (a value from the People "Type" drop-down)
-    [string]$SubjectPersonType = "Subject",
-    [string]$SourcePersonType  = "Unknown",                                                 # People type for a set-aside Source person
-
-    # The name ArkCase uses for a Partner Agency link
-    [string]$PartnerAgencyLinkType = "PARTNER_AGENCY",
-
-    # What separates several organizations in the Partner Agency cell (and its type cell).
-    # Use ";" if any organization name itself contains a comma.
-    [string]$PartnerSeparator = ",",
-
-    # Lead Investigator names are turned into logins like "john.doe@its.ny.gov"
-    [string]$LoginDomain = "its.ny.gov",
-
-    # What separates several names in that column
-    [string]$ParticipantSeparator = ",",
-    # The participant type they get on the case (a value from the Participants "Type" drop-down)
-    [string]$ParticipantType = "investigator",
-
-    # Add -WhatIf to test: shows what would happen, creates nothing (without it, the script asks)
-    [switch]$WhatIf
+    [string]$ModulePath  = "V:\CLS\Bureaus\EESStaff\_scripts\_Briefcase\TestingEnvironment\Functions.psm1",   # for the environment picker (URL + token)
+    [string]$CsvPath     = "",                                   # the same spreadsheet as the case script - empty = ask
+    [string]$LogFolder   = "V:\CLS\Bureaus\EESStaff\_scripts\_Briefcase\TestingEnvironment",                    # where the close log is saved
+    [string]$Environment = "",                                   # Stage or Prod - empty = ask
+    [string]$KeyColumn   = "Case Title",                         # the column matched against the case titles in ArkCase
+    [string]$ApproverLogin = "",                                 # only with -UseApprovalFlow $true: who approves, e.g. "santha.chinnadurai@its.ny.gov" - empty = ask
+    [string]$OwningGroup = "DOH_INV_DIRECTOR@ITS.NY.GOV",        # only with -UseApprovalFlow $true: the group sent with the approval
+    [bool]$UseApprovalFlow = $false,                             # $false = close directly (default); $true = like the screen (goes to IN APPROVAL)
+    [switch]$WhatIf                                              # dry run: shows what would happen, changes nothing
 )
 
-
-# =====================================================================
-# SETUP
-# =====================================================================
-
-# Load the shared helpers (ScriptHelpers.ps1, in the same folder as Functions.psm1), then:
-# secure connection + load Functions.psm1 + Stage/Prod menu. Stops if anything went wrong.
-. (Join-Path (Split-Path $ModulePath) "ScriptHelpers.ps1")                         # load the shared helpers (the dot runs the file inside this script)
-$EnvName = Start-BriefcaseScript -ModulePath $ModulePath -Environment $Environment          # secure connection + Functions.psm1 + Stage/Prod menu (Start-BriefcaseScript is in ScriptHelpers.ps1)
-if (-not $EnvName) { return }                                                               # something went wrong -> stop (the reason is shown)
-
-# Settings that depend on the environment
-# The log file name includes the environment, e.g. CaseMigrationLog_Stage.csv
-$LogPath = Join-Path $LogFolder "CaseMigrationLog_$EnvName.csv"
-# Pick the originator ID for this environment (0 = no originator)
-$DefaultOriginatorPersonId = if ($EnvName -eq "Prod") { $ProdOriginatorPersonId } else { $StageOriginatorPersonId }
-
-# Dry run or real run? (asks only when -WhatIf wasn't typed; Get-RunMode is in ScriptHelpers.ps1)
-$mode = Get-RunMode -WhatIf:$WhatIf -RealRunText "creates the cases"
-if ($null -eq $mode) { return }                                                             # not 1 or 2 -> stop
-$WhatIf = $mode                                                                             # store the answer: $true = dry run, $false = real run
-
-# Stop early if the module didn't give us a server address and token
-# (the environment picker fills these two; empty means something is wrong in Functions.psm1)
-if ([string]::IsNullOrWhiteSpace($Global:StageUrl)) { Write-Host "StageUrl is empty - check Functions.psm1" -ForegroundColor Red; return }
-if ([string]::IsNullOrWhiteSpace($Global:Token))    { Write-Host "Token is empty - check Functions.psm1" -ForegroundColor Red; return } # no token -> stop
-
-# Stop early if the CASE MIGRATION section hasn't been added to the module yet
-# Go through the 11 API functions this script needs, one name at a time...
-foreach ($f in "Get-AllPersons", "New-Person", "Get-AllOrganizations", "New-Organization", "Get-AllUserLogins",
-               "Get-AllCases", "Test-CaseExists", "New-CaseFile", "Add-CaseLink", "Set-CaseAssignee", "Add-CaseParticipants") { # ...the 11 function names
-    # ...and if one can't be found in the loaded module, say which one and stop
-    if (-not (Get-Command $f -ErrorAction SilentlyContinue)) {
-        Write-Host "Function '$f' not found in $ModulePath - add the CASE MIGRATION section to the module and save it." -ForegroundColor Red # say which one is missing...
-        return                                                                              # ...and stop
+# ----- SETUP (shared helpers: ScriptHelpers.ps1, in the same folder as Functions.psm1) -----
+. (Join-Path (Split-Path $ModulePath) "ScriptHelpers.ps1")                        # load the shared helpers (the dot runs the file inside this script)
+$EnvName = Start-BriefcaseScript -ModulePath $ModulePath -Environment $Environment  # secure connection + Functions.psm1 + Stage/Prod menu
+if (-not $EnvName) { return }                                                      # something went wrong -> stop (the reason is shown)
+foreach ($f in "Get-AllCases", "GetCaseByID", "Close-Case") {                     # this script uses these three from Functions.psm1
+    if (-not (Get-Command $f -ErrorAction SilentlyContinue)) {                          # one of them is missing from Functions.psm1...
+        Write-Host "Function '$f' not found in $ModulePath." -ForegroundColor Red; return # ...say which one, and stop
     }
 }
+$CloseLogPath = Join-Path $LogFolder "CaseCloseLog_$EnvName.csv"                   # this script's own log
 
-
-# =====================================================================
-# SMALL HELPERS   (Get-ErrorText, Get-RowValue and Get-NameKey are in ScriptHelpers.ps1)
-# =====================================================================
-
-# Change a spreadsheet date into the format ArkCase wants.
-# Example: "10/28/2026" becomes "2026-10-28T00:00:00.000Z". An empty cell stays empty.
-function ConvertTo-ArkDate {
-    # $Text is the date as written in the cell
-    param([string]$Text)
-    # Empty cell -> give back empty text
-    if ([string]::IsNullOrWhiteSpace($Text)) { return "" }
-    # Read the date, write it as year-month-day, and add the time part ArkCase expects
-    return ([datetime]::Parse($Text)).ToString("yyyy-MM-dd") + "T00:00:00.000Z"
+$mode = Get-RunMode -WhatIf:$WhatIf -RealRunText "closes the cases"              # dry run or real run? (asks only without -WhatIf)
+if ($null -eq $mode) { return }                                                    # not 1 or 2 -> stop
+$WhatIf = $mode                                                                         # store the answer: $true = dry run, $false = real run
+if ($UseApprovalFlow -and -not $ApproverLogin) {                                   # the approval needs an approver...
+    $ApproverLogin = (Read-Host "Approver login (e.g. first.last@its.ny.gov)").Trim()   # ...ask for one
+    if (-not $ApproverLogin) { Write-Host "No approver given - nothing done." -ForegroundColor Red; return } # no approver typed -> stop
 }
 
-# =====================================================================
-# PEOPLE - migration rules
-# =====================================================================
-
-# Look for a person by full name, e.g. "Andy Fordjour".
-# Gives back their ID if found, nothing if not found.
-# Stops with an error if two people have the same name (the script can't know which one is meant).
-function Find-PersonId {
-    # $Persons = the list loaded from ArkCase; $FullName = "First Last"
-    param($Persons, [string]$FullName)
-    # Tidy the name: double spaces become single, outer spaces removed
-    $wanted  = ($FullName -replace '\s+', ' ').Trim()
-    # Collect every person whose (tidied) name equals it - capitals don't matter
-    $matches = @($Persons | Where-Object { (([string]$_.name) -replace '\s+', ' ').Trim() -eq $wanted })
-    # Nobody with that name -> give back nothing
-    if ($matches.Count -eq 0) { return $null }
-    # More than one -> stop this row; the duplicate must be cleaned up in ArkCase first
-    if ($matches.Count -gt 1) { throw "$($matches.Count) people are named '$wanted' - resolve the duplicate in ArkCase first." }
-    # Exactly one -> give back their ID as a number
-    return [long]$matches[0].object_id_s
+# ----- HELPERS -----
+# Get-ErrorText, Get-RowValue and Get-NameKey are in ScriptHelpers.ps1
+function Get-ChangeDate {                                                          # the moment the script closes the case, e.g. "2026-11-20T14:21:05.000"
+    return (Get-Date).ToUniversalTime().ToString("yyyy-MM-dd'T'HH:mm:ss.fff")      # now, in UTC - the same as the screen sends
 }
 
-# Find the person, or create them if they don't exist. Gives back their ID and name.
-# In a test run (-WhatIf) nothing is created.
-function Resolve-Person {
-    # $Role is only used in the messages, e.g. "subject" or "source person (People)"
-    param($Persons, [string]$FirstName, [string]$LastName, [string]$Role)
+# ----- ARKCASE CALLS -----
+# Get-AllCases (every case in ArkCase) is in Functions.psm1 - this script uses that one.
+# GetCaseByID (read one case) is also in Functions.psm1 - this script uses it to read a case's status.
+# Close-Case (the "change status" call) is also in Functions.psm1 - this script uses that one.
 
-    # Remove spaces around the first and last name
-    $first = ([string]$FirstName).Trim(); $last = ([string]$LastName).Trim()
-    # Both names are needed - stop this row if one is missing
-    if (-not $first -or -not $last) { throw "$Role first and last name are both required." }
-    # Put the full name together: "First Last"
-    $full = "$first $last"
-
-    # Look the person up in the list loaded from ArkCase
-    $id = Find-PersonId -Persons $Persons -FullName $full
-    # Found -> say so (white)
-    if ($id) { Write-Host "  $($Role): $full (found, person $id)" }
-    # Not found, dry run -> only say it would be created (yellow), use ID 0 as a placeholder
-    elseif ($WhatIf) { Write-Host "  $($Role): $full (would create)" -ForegroundColor Yellow; $id = 0 }
-    # Not found, real run -> create the person in ArkCase
-    else {
-        # New-Person (in Functions.psm1) creates them and gives back the new ID
-        $id = New-Person -FirstName $first -LastName $last
-        # Say so (green)
-        Write-Host "  $($Role): $full (created, person $id)" -ForegroundColor Green
-        # Add the new person to our list, so later rows with the same name use them instead of creating another
-        $Persons.Add([pscustomobject]@{ name = $full; object_id_s = $id })
-    }
-    # Give back the ID, the name, and the kind of thing it is (used later when linking)
-    return @{ Id = [long]$id; Name = $full; TargetType = "PERSON" }
-}
-
-
-# =====================================================================
-# ORGANIZATIONS - migration rules
-# =====================================================================
-
-# The 4 organization types in the ArkCase drop-down
-$AllowedOrgTypes = "Government", "Corporation", "Non-profit", "Unknown"
-
-# Check the type from the sheet:
-#   - blank                             -> the default ("Unknown")
-#   - different capitals ("non-profit") -> fixed to the ArkCase spelling ("Non-profit")
-#   - anything else (typo)              -> the default, with a yellow warning
-function Get-OrganizationType {
-    # $Type = what's written in the sheet's type cell
-    param([string]$Type)
-    # Remove spaces around it
-    $t = ([string]$Type).Trim()
-    # Blank -> use the default type
-    if (-not $t) { return $OrganizationType }
-    # Look for it in the 4 allowed types (-eq ignores capitals) and take the ArkCase spelling
-    $match = $AllowedOrgTypes | Where-Object { $_ -eq $t } | Select-Object -First 1   # -eq ignores capitals
-    # Found -> give back the correct spelling
-    if ($match) { return $match }
-    # Not one of the 4 -> warn in yellow and use the default
-    Write-Host "  organization type '$t' is not a drop-down option - using '$OrganizationType'" -ForegroundColor Yellow
-    return $OrganizationType                                                                # use the default type
-}
-
-# Look for an organization by name. Gives back its ID, nothing if not found,
-# or stops if two organizations have the same name.
-function Find-OrganizationId {
-    # $Organizations = the list loaded from ArkCase; $Name = the organization's name
-    param($Organizations, [string]$Name)
-    # Tidy the name: double spaces become single, outer spaces removed
-    $wanted  = ($Name -replace '\s+', ' ').Trim()
-    # Collect every organization whose (tidied) name equals it - capitals don't matter
-    $matches = @($Organizations | Where-Object { (([string]$_.name) -replace '\s+', ' ').Trim() -eq $wanted })
-    # None -> give back nothing
-    if ($matches.Count -eq 0) { return $null }
-    # More than one -> stop this row; the duplicate must be cleaned up in ArkCase first
-    if ($matches.Count -gt 1) { throw "$($matches.Count) organizations are named '$wanted' - resolve the duplicate in ArkCase first." }
-    # Exactly one -> give back its ID as a number
-    return [long]$matches[0].object_id_s
-}
-
-# Find the organization, or create it if it doesn't exist. Gives back its ID and name.
-# $Type is only used when a NEW organization is created; an existing one keeps its type.
-function Resolve-Organization {
-    # $Role is only used in the messages, e.g. "subject" or "partner agency"
-    param($Organizations, [string]$Name, [string]$Role, [string]$Type)
-
-    # Remove spaces around the name
-    $name = ([string]$Name).Trim()
-    # Look it up in the list loaded from ArkCase
-    $id = Find-OrganizationId -Organizations $Organizations -Name $name
-    # Found -> say so (white)
-    if ($id) { Write-Host "  $($Role): $name (found, organization $id)" }
-    # Not found -> it needs creating
-    else {
-        $Type = Get-OrganizationType $Type      # check the type once (blank or typo -> default)
-        # Dry run -> only say it would be created (yellow), and give back ID 0 as a placeholder
-        if ($WhatIf) {
-            Write-Host "  $($Role): $name (would create organization, type '$Type')" -ForegroundColor Yellow # yellow = a new organization would be created
-            return @{ Id = 0; Name = $name; TargetType = "ORGANIZATION" }                   # give back ID 0 as a placeholder
-        }
-        # Real run -> New-Organization (in Functions.psm1) creates it and gives back the new ID
-        $id = New-Organization -Name $name -Type $Type
-        # Say so (green)
-        Write-Host "  $($Role): $name (created, organization $id, type '$Type')" -ForegroundColor Green
-        # Add it to our list, so later rows with the same name use it instead of creating another
-        $Organizations.Add([pscustomobject]@{ name = $name; object_id_s = $id })
-    }
-    # Give back the ID, the name, and the kind of thing it is (used later when linking)
-    return @{ Id = [long]$id; Name = $name; TargetType = "ORGANIZATION" }
-}
-
-
-# =====================================================================
-# CASE - migration rules
-# =====================================================================
-
-# Decide whether the Subject (or Source) in this row is a person or an organization.
-#   Organization filled in, names empty  -> "ORGANIZATION"
-#   Names filled in, organization empty  -> "PERSON"
-#   BOTH filled in                       -> "ORGANIZATION" (the organization has priority; the person
-#                                           is added to the case's People section in STEP 3)
-#   Both empty                           -> Source: "NONE" (Source is optional - yellow notice, row goes on)
-#                                           Subject: error, and nothing is created for this row
-#   Only half a name                     -> error, and nothing is created for this row
-function Get-PartyType {
-    param($Row, [string]$Prefix)      # $Prefix is "Subject" or "Source"
-
-    # Read the three cells for this Subject / Source, without spaces around them
-    $org       = ([string]$Row."$Prefix (Organization)").Trim()
-    $first     = ([string]$Row."$Prefix (Person First Name)").Trim()                        # the first-name cell, no outer spaces
-    $last      = ([string]$Row."$Prefix (Person Last Name)").Trim()                         # the last-name cell, no outer spaces
-    # True when at least one of the two name cells has something in it
-    $hasPerson = [bool]($first -or $last)
-
-    # Nothing filled in at all...
-    if (-not $org -and -not $hasPerson) {
-        if ($Prefix -eq "Source") { return "NONE" }      # Source is optional - it may be left blank
-        # ...the Subject is required, so stop this row
-        throw "$Prefix is empty - fill in either $Prefix (Organization) or the $Prefix person's names."
-    }
-    # A name was started but only first OR last is there - stop this row
-    if ($hasPerson -and -not ($first -and $last)) { throw "$Prefix person needs both a first and a last name." }
-    if ($org) { return "ORGANIZATION" }      # an organization was given (with or without a person) - it has priority
-    # Only a person was given
-    return "PERSON"
-}
-
-# Find or create the Subject / Source - a person or an organization, depending on the columns filled.
-# Uses the lists loaded in the main part ($persons, $orgs).
-function Resolve-Party {
-    # $Type is what Get-PartyType decided: "PERSON" or "ORGANIZATION"
-    param($Row, [string]$Prefix, [string]$Type)
-    # Organization -> read its type cell, then find or create the organization
-    if ($Type -eq "ORGANIZATION") {
-        $orgType = Get-RowValue -Row $Row -ColumnName "$Prefix Organization Type"           # read its type cell (header spacing doesn't matter)
-        return Resolve-Organization -Organizations $orgs -Name $Row."$Prefix (Organization)" -Role $Prefix.ToLower() -Type $orgType # find or create the organization
-    }
-    # Person -> find or create the person from the first and last name cells
-    return Resolve-Person -Persons $persons -FirstName $Row."$Prefix (Person First Name)" -LastName $Row."$Prefix (Person Last Name)" -Role $Prefix.ToLower()
-}
-
-# The case description: the sheet's description, plus the columns the case form has no place for,
-# plus the Closing Note (if the row has one)
-function Get-CaseDetails {
-    # $Row = one spreadsheet row
-    param($Row)
-    # The columns the case form has no field for - each one in its own paragraph (<p>...</p>)
-    $extra = "<p>Migrated data</p>" +
-             "<p>Subject (Organization): $($Row.'Subject (Organization)')</p>" +            # paragraph: Subject organization
-             "<p>Source (Organization): $($Row.'Source (Organization)')</p>" +              # paragraph: Source organization
-             "<p>Lead Investigator: $($Row.'Assignee (Lead Investigator)')</p>" +           # paragraph: Lead Investigator
-             "<p>Status: $($Row.Status)</p>" +                                              # paragraph: Status
-             "<p>Closing Date: $($Row.'Closing Date')</p>"                                  # paragraph: Closing Date
-    # The Closing Note column (Get-RowValue ignores spaces and capitals in the header)
-    $closingNote = (Get-RowValue -Row $Row -ColumnName "Closing Note").Trim()
-    # Its own paragraph - only when the cell has something in it
-    $closingPart = if ($closingNote) { "<p>Closing Note: $closingNote</p>" } else { "" }
-    # The description box takes HTML: the description, then the extra paragraphs, then the Closing Note
-    return "<p>$($Row.Description)</p>$extra$closingPart"
-}
-
-
-# =====================================================================
-# ASSIGNEE - migration rules
-# =====================================================================
-
-# Is this user active? "ACTIVE" = yes, "DISABLED" (or anything else) = no.
-# Users with no status recorded are treated as active.
-function Test-UserActive {
-    # $Status = the user's status from ArkCase (active_state_s)
-    param([string]$Status)
-    # True when there is no status, or it is VALID or ACTIVE
-    return (-not $Status) -or ($Status -in @("VALID", "ACTIVE"))
-}
-
-# Turn what's in the Assignee cell into an ArkCase login.
-#   "John Doe"             -> "john.doe@its.ny.gov"   (first name . last name)
-#   "john.doe@its.ny.gov"  -> used as it is           (you can also type the login directly)
-#   empty cell             -> nothing
-function ConvertTo-Login {
-    # $Value = what's written in the Assignee cell
-    param([string]$Value)
-    # Remove spaces around it
-    $v = ([string]$Value).Trim()
-    # Empty -> no login
-    if (-not $v) { return "" }
-    # Already a login (has an @) -> use it, in lower case
-    if ($v -like "*@*") { return $v.ToLower() }
-    # Split the name into words ("John Doe" -> "John", "Doe")
-    $words = @($v -split '\s+' | Where-Object { $_ })
-    if ($words.Count -lt 2) { return "" }              # needs both a first and a last name
-    # First word . last word @ domain, all lower case: "john.doe@its.ny.gov"
-    return ("{0}.{1}@{2}" -f $words[0], $words[-1], $LoginDomain).ToLower()
-}
-
-
-# =====================================================================
-# MAIN PART - this is where the script actually starts working
-# =====================================================================
-
-# Read the spreadsheet
-# Stop if the CSV file isn't there
-# Ask for the CSV (a name in the Functions.psm1 folder, or a full path); Read-CsvFromFolder is in ScriptHelpers.ps1
-$csv = Read-CsvFromFolder -Folder (Split-Path $ModulePath) -Path $CsvPath
+# ----- MAIN PART -----
+$csv = Read-CsvFromFolder -Folder (Split-Path $ModulePath) -Path $CsvPath         # ask for the CSV (a name in the Functions.psm1 folder, or a full path)
 if (-not $csv) { return }                                                          # file not found -> stop
-$CsvPath = $csv.Path                                                               # the full path, for the summary
-# Read every row; rows with an empty Case Title are left out
-$rows = @($csv.Rows | Where-Object { $_.$KeyColumn })
-# Say how many rows were read
-Write-Host "Read $($rows.Count) row(s) from $CsvPath" -ForegroundColor Cyan
-
-# Stop if two rows have the same Case Title (the script couldn't tell them apart)
-# Group the rows by Case Title and keep only the groups with more than one row
-$dupes = @($rows | Group-Object { $_.$KeyColumn.Trim() } | Where-Object { $_.Count -gt 1 })
-if ($dupes.Count -gt 0) {                                                                   # any repeated titles...
-    # List each repeated title in red, then stop
-    Write-Host "These '$KeyColumn' values appear more than once - make them unique first:" -ForegroundColor Red
-    $dupes | ForEach-Object { Write-Host "  $($_.Name) ($($_.Count) rows)" -ForegroundColor Red } # ...list each one in red
-    return                                                                                  # ...and stop
+$rows = @($csv.Rows | Where-Object { $_.$KeyColumn })                              # every row with a Case Title
+Write-Host "Loading cases from ArkCase..." -ForegroundColor Cyan                        # show that loading has started
+try { $allCases = Get-AllCases }                                                   # every case in ArkCase (Get-AllCases is in Functions.psm1)
+catch { Write-Host "Could not load cases: $(Get-ErrorText $_)" -ForegroundColor Red; return } # loading failed -> show why and stop
+$caseIds = @{}                                                                     # title -> list of case IDs with that title
+foreach ($c in $allCases) {                                                             # go through the cases one at a time
+    $title = if ($c.title_parseable) { $c.title_parseable } else { $c.title_t }    # the case title in the search results
+    if (-not $title) { continue }                                                       # no title -> skip it
+    $k = Get-NameKey $title                                                             # its tidied title (single spaces, lower case)
+    if ($caseIds.ContainsKey($k)) { $caseIds[$k] += [string]$c.object_id_s } else { $caseIds[$k] = @([string]$c.object_id_s) } # add its ID to that title's list (2+ IDs = duplicate)
 }
-# Dry run -> just say so (yellow)
-# Dry run -> a yellow notice. Real run -> summary, then wait for YES (Confirm-Run is in ScriptHelpers.ps1)
-if (-not (Confirm-Run -WhatIf:$WhatIf -Action "CREATE cases" -Summary ([ordered]@{
-        Environment = "$EnvName   $Global:StageUrl"                                         # summary line: which environment and server
-        Spreadsheet = "$CsvPath ($($rows.Count) rows)"                                      # summary line: which file and how many rows
-        Log         = $LogPath }))) { return }                                              # summary line: where the log goes (not YES -> stop)
+Write-Host "Loaded $($allCases.Count) case(s) from ArkCase ($($caseIds.Count) different titles)." -ForegroundColor Cyan # how many cases, and how many different titles
+if ($allCases.Count -gt 0 -and $caseIds.Count -eq 0) { Write-Host "No case titles found in the search results - tell Claude which field holds the title." -ForegroundColor Red; return } # cases but no titles -> the title field has another name; stop
+$closeLog = @{}                                                                    # this script's earlier results (kept as a record - not used to skip)
+if (Test-Path -LiteralPath $CloseLogPath) { foreach ($e in Import-Csv -LiteralPath $CloseLogPath -Encoding UTF8) { $closeLog[$e.Key] = $e } } # read this script's earlier log, if there is one (a record only)
 
-# Read the log from earlier runs, so finished rows are skipped
-# $log is a lookup list: Case Title -> what happened to that row last time
-$log = @{}
-# Only if a log file already exists for this environment
-if (Test-Path -LiteralPath $LogPath) {
-    # Put each line of the log into the lookup list, under its Case Title (the Key column)
-    foreach ($e in Import-Csv -LiteralPath $LogPath -Encoding UTF8) { $log[$e.Key] = $e }
-}
+$toClose = @($rows | Where-Object { (Get-RowValue -Row $_ -ColumnName "Status").Trim() -eq "Closed" })   # only rows marked Closed
+Write-Host "Read $($rows.Count) row(s); $($toClose.Count) marked Closed." -ForegroundColor Cyan # how many rows, and how many are marked Closed
+if (-not (Confirm-Run -WhatIf:$WhatIf -Action "CLOSE cases" -DryRunText "DRY RUN - nothing will be changed." -Summary ([ordered]@{   # dry run notice, or summary + YES
+        Environment = "$EnvName   $Global:StageUrl"                                     # summary line: which environment and server
+        Rows        = "$($toClose.Count) marked Closed"                                 # summary line: how many rows will be closed
+        Approval    = $(if ($UseApprovalFlow) { "yes - approver $ApproverLogin" } else { 'no - close directly' }) }))) { return } # summary line: approval or not (not YES -> stop)
 
-# Download people, organizations and users once, before going through the rows
-Write-Host "Loading people, organizations and users from ArkCase..." -ForegroundColor Cyan
-try {                                                                                       # anything inside 'try' that fails goes to 'catch' below
-    # Every person in ArkCase (Get-AllPersons is in Functions.psm1)
-    $persons = Get-AllPersons;       Write-Host "Loaded $($persons.Count) people." -ForegroundColor Cyan
-    # Every organization in ArkCase (Get-AllOrganizations is in Functions.psm1)
-    $orgs    = Get-AllOrganizations; Write-Host "Loaded $($orgs.Count) organizations." -ForegroundColor Cyan
-    # Every user, as a lookup list: login -> status (Get-AllUserLogins is in Functions.psm1)
-    $users   = Get-AllUserLogins
-    # Count how many of those users are active
-    $activeCount = @($users.Values | Where-Object { Test-UserActive $_ }).Count
-    Write-Host "Loaded $($users.Count) users ($activeCount active)." -ForegroundColor Cyan  # how many users, and how many are active
-    # Every case already in ArkCase, as a lookup list: tidied title -> every case ID with that title
-    $existingCases = @{}
-    $allCases = Get-AllCases                                                       # (Get-AllCases is in Functions.psm1)
-    foreach ($c in $allCases) {                                                             # go through the cases one at a time
-        $title = if ($c.title_parseable) { $c.title_parseable } else { $c.title_t }   # the title in the search results
-        if (-not $title) { continue }                                                       # no title -> skip it
-        $k = Get-NameKey $title                                                 # single spaces, lower case
-        if ($existingCases.ContainsKey($k)) { $existingCases[$k] += [string]$c.object_id_s } else { $existingCases[$k] = @([string]$c.object_id_s) } # add its ID to that title's list (2+ IDs = duplicate)
+$LogColumns = "Key","CaseId","Resolution","ChangeDate","StatusBefore","StatusAfter","Status","Error","Time"   # the close log's columns
+$done = 0; $failed = 0; $skipped = 0; $dupes = 0                                   # counters for the summary
+
+foreach ($row in $rows) {                                                          # every row - those not marked Closed are skipped with a note
+    $key = $row.$KeyColumn.Trim()                                                  # this row's Case Title
+    Write-Host ""; Write-Host "[$key]"                                                  # a blank line, then this row's Case Title
+    $sheetStatus = (Get-RowValue -Row $row -ColumnName "Status").Trim()            # the row's Status in the sheet, e.g. Closed / Open
+    if ($sheetStatus -ne "Closed") {                                               # not Closed -> leave the case as it is
+        $shown = if ($sheetStatus) { $sheetStatus } else { "blank" }                    # what to show: the status, or 'blank' if the cell is empty
+        Write-Host "  status in the sheet is '$shown' - not closed, skipped" -ForegroundColor DarkGray; $skipped++; continue # grey note, count it, go to the next row
     }
-    Write-Host "Loaded $($allCases.Count) cases ($($existingCases.Count) different titles)." -ForegroundColor Cyan # how many cases, and how many different titles
-    # Cases came back but none had a readable title -> the title field has another name; stop rather than create duplicates
-    if ($allCases.Count -gt 0 -and $existingCases.Count -eq 0) { Write-Host "No case titles found in the search results - tell Claude which field holds the title." -ForegroundColor Red; return }
-}
-# If any of the three downloads fails, the script can't work - show why and stop
-catch { Write-Host "Could not load from ArkCase: $(Get-ErrorText $_)" -ForegroundColor Red; return }
+    $result = [ordered]@{ Key = $key; CaseId = ""; Resolution = ""; ChangeDate = ""; StatusBefore = ""; StatusAfter = ""; Status = ""; Error = ""; Time = (Get-Date).ToString("s") } # this row's line for the close log
+    try {                                                                               # anything inside 'try' that fails goes to 'catch' below
+        $ids = @($caseIds[(Get-NameKey $key)])                                   # every ArkCase case with this title
+        if (-not $caseIds.ContainsKey((Get-NameKey $key))) { Write-Host "  no case with this title in ArkCase - skipped" -ForegroundColor Yellow; $skipped++; continue } # title not in Briefcase -> yellow note, next row
+        if ($ids.Count -gt 1) { Write-Host "  DUPLICATE - $($ids.Count) cases have this title (IDs $($ids -join ', ')) - not closed" -ForegroundColor Magenta; $dupes++; continue } # title in Briefcase 2+ times -> DUPLICATE, next row
+        $caseId = $ids[0]                                                          # exactly one - this is the case
+        $result.CaseId = $caseId                                                        # note the case ID for the log
+        $resolution = (Get-RowValue -Row $row -ColumnName "Case Resolution").Trim()   # e.g. Unsubstantiated
+        $resText = if ($resolution) { "resolution '$resolution'" } else { "no resolution" }   # for the messages (Case Resolution is optional)
+        $result.Resolution = $resolution                                                # note the resolution for the log
+        $result.ChangeDate = Get-ChangeDate                                        # closed now (the sheet's Closing Date is not used)
 
-# The columns of the results log, always in this order
-$LogColumns = "Key","CaseId","CaseNumber","SubjectType","SubjectId","SourceType","SourceId","PartnerAgencyId","Assignee","Participants","LinksDone","SheetStatus","Status","Error","Time"
+        $before = (GetCaseByID -CaseID $caseId -ErrorAction Stop).status          # where the case is now (GetCaseByID is in Functions.psm1)
+        $result.StatusBefore = $before                                                  # note the status before, for the log
+        if ($before -in "CLOSED", "IN APPROVAL") { Write-Host "  case $caseId is already $before - skipped" -ForegroundColor DarkGray; $skipped++; continue } # already closed (or waiting for approval) -> nothing to do
 
-# Counters for the summary at the end
-$done = 0; $failed = 0; $skipped = 0
+        if ($WhatIf) { Write-Host "  [would close case $caseId ($before -> CLOSED), $resText, date $($result.ChangeDate)]" -ForegroundColor DarkGray; $done++; continue } # dry run -> only say what would happen
 
-# ----- Go through the spreadsheet one row at a time -----
-foreach ($row in $rows) {
-    # This row's Case Title, without spaces around it
-    $key      = $row.$KeyColumn.Trim()
-    $previous = $log[$key]          # what happened to this row last time (if anything)
-    # Blank line, then the Case Title in brackets, so each row's output is easy to spot
-    Write-Host ""
-    Write-Host "[$key]"                                                                     # this row's Case Title in brackets
-
-    # Not a Case Type we migrate? Skip it (blank = the default type, which is migrated).
-    $rowType = if (([string]$row.'Case Type').Trim()) { ([string]$row.'Case Type').Trim() } else { $DefaultCaseType }
-    if ($rowType -notin $MigrateCaseTypes) {                                       # -notin ignores capitals
-        Write-Host "  case type '$rowType' is not migrated - skipped" -ForegroundColor DarkGray # grey note
-        $skipped++; continue                                                                # count it and go to the next row
+        Close-Case -CaseId $caseId -Resolution $resolution -ChangeDate $result.ChangeDate `
+                   -UseApprovalFlow $UseApprovalFlow -ApproverLogin $ApproverLogin -OwningGroup $OwningGroup   # send the change (Close-Case is in Functions.psm1)
+        $result.StatusAfter = (GetCaseByID -CaseID $caseId -ErrorAction Stop).status   # read it back (IN APPROVAL or CLOSED)
+        Write-Host "  case $caseId : $before -> $($result.StatusAfter) ($resText)" -ForegroundColor Green # green = closed; shows the status before and after
+        $result.Status = "Sent"; $done++                                                # mark the row as sent, and count it
     }
-
-    # Already in ArkCase? Checked against ArkCase itself, so it works even if the log was edited or lost.
-    $ids = @($existingCases[(Get-NameKey $key)] | Where-Object { $_ })   # every ArkCase case with this title
-    if ($ids.Count -gt 1) {                                                        # 2 or more -> can't tell which is right
-        Write-Host "  DUPLICATE - $($ids.Count) cases already have this title (IDs $($ids -join ', ')) - skipped" -ForegroundColor Magenta # magenta = a title to clean up in ArkCase
-        $skipped++; continue                                                                # count it and go to the next row
+    catch {                                                                             # something failed on this row...
+        $result.Status = "Failed"; $result.Error = Get-ErrorText $_                # keep the reason for the log
+        Write-Host "  FAILED: $($result.Error)" -ForegroundColor Red; $failed++         # ...show why, count it, and carry on
     }
-    # The existing case: found by title, or (if not in the search results yet) the log's case ID if it still exists
-    try {
-        $existingId = if ($ids.Count -eq 1) { $ids[0] }                                     # found by title -> that case
-                      elseif ($previous -and $previous.CaseId -and (Test-CaseExists ([long]$previous.CaseId))) { $previous.CaseId } # or: the log's case ID, if that case still exists
-                      else { $null }                                                        # or: no existing case
-    }
-    catch { Write-Host "  could not check case $($previous.CaseId) in ArkCase: $(Get-ErrorText $_) - skipped, try again later" -ForegroundColor Red; $failed++; continue } # checking failed -> red note, count it, next row
-    if ($existingId) {                                                                      # there is already a case for this row...
-        # The log says this case stopped halfway -> carry on below and only finish the missing steps
-        $unfinished = $previous -and $previous.CaseId -eq $existingId -and $previous.Status -ne "Done"
-        if (-not $unfinished) {                                                    # otherwise it's finished -> skip it
-            Write-Host "  already in ArkCase (case $existingId) - skipping" -ForegroundColor DarkGray # grey = nothing to do
-            $skipped++; continue                                                            # count it and go to the next row
-        }
-    }
-    elseif ($previous) {                                                                    # no case, but the log mentions one...
-        # The log mentions this row, but its case is gone (deleted) -> forget the old log line and create it again
-        Write-Host "  log mentions case $($previous.CaseId), but it's no longer in ArkCase - creating it again" -ForegroundColor Yellow
-        $previous = $null                                                                   # ...forget the old log line
-    }
-
-    # This row's line for the log. "LinksDone" lists the steps already finished
-    # (links and assignee), so a rerun doesn't repeat them.
-    # Assignee and LinksDone are carried over from last time, if this row ran before.
-    $result = [ordered]@{
-        Key = $key; CaseId = ""; CaseNumber = ""                                            # the row, and its case (filled in later)
-        SubjectType = ""; SubjectId = ""; SourceType = ""; SourceId = ""; PartnerAgencyId = "" # Subject / Source / Partner Agency (filled in later)
-        Assignee  = $(if ($previous) { [string]$previous.Assignee } else { "" })            # assignee from last time, if any
-        Participants = ""                                                                   # participants (filled in STEP 5b)
-        LinksDone = $(if ($previous) { [string]$previous.LinksDone } else { "" })           # steps already finished last time, if any
-        SheetStatus = $row.Status; Status = ""; Error = ""; Time = (Get-Date).ToString("s") # the sheet's Status, this run's result, any error, the time
-    }
-
-    # Everything for this row happens inside "try": if any step fails, the "catch" further down
-    # records the error and the script moves on to the next row.
-    try {
-        # STEP 1 - Check the Subject and Source columns. If they break the rules, stop here (nothing created).
-        # Is the Subject a person or an organization? (Get-PartyType stops the row if the cells break the rules)
-        $subjectType = Get-PartyType -Row $row -Prefix "Subject"
-        # Same for the Source (it can also be "NONE" - left blank)
-        $sourceType  = Get-PartyType -Row $row -Prefix "Source"
-        # Write both answers into the log line and on screen
-        $result.SubjectType = $subjectType; $result.SourceType = $sourceType
-        Write-Host "  subject type: $subjectType   source type: $sourceType"                # show what was decided
-        # For Subject and then Source: if both the organization and a first name are filled in...
-        foreach ($prefix in "Subject", "Source") {
-            if (([string]$row."$prefix (Organization)").Trim() -and ([string]$row."$prefix (Person First Name)").Trim()) { # both the organization and a first name are filled in...
-                # ...say (yellow) that the organization is used and the person goes to People
-                Write-Host "  $prefix has a person AND an organization - using the organization; the person goes to People" -ForegroundColor Yellow
-            }
-        }
-
-        # Blank Source -> yellow notice; the row carries on
-        if ($sourceType -eq "NONE") {
-            Write-Host "  Source is blank - no Originating Source will be linked" -ForegroundColor Yellow # yellow note; the row carries on
-        }
-        # Originator: NOT taken from the Source any more. Only the default person for this
-        # environment is used, if set - otherwise the case is created with no originator.
-        # (The Source is still linked to the case as Originating Source in STEP 4.)
-
-        # STEP 2 - Find (or create) the Source, the Subject and the Partner Agency
-        # Source: find or create it - or nothing at all if the Source is blank
-        $source  = if ($sourceType -ne "NONE") { Resolve-Party -Row $row -Prefix "Source" -Type $sourceType } else { $null }
-        # Subject: find or create it
-        $subject = Resolve-Party -Row $row -Prefix "Subject" -Type $subjectType
-        # Write their IDs into the log line (Source stays empty when there isn't one)
-        $result.SourceId = $(if ($source) { $source.Id } else { "" }); $result.SubjectId = $subject.Id
-        $originatorId = $DefaultOriginatorPersonId   # 0 = no originator
-
-        # Partner Agencies - a list, made from:
-        #   a) the Partner Agency cell, split on $PartnerSeparator ("OPWDD, Sheriff's Office" -> 2 names)
-        #      with its type cell split the same way (one type = used for all; blank = Unknown)
-        # An empty list to collect the partner agencies in
-        $partnerItems = New-Object System.Collections.Generic.List[object]
-        # The separator, made safe to use for splitting (a "." or "|" would otherwise mean something special)
-        $sep   = [regex]::Escape($PartnerSeparator)
-        # Split the Partner Agency cell into names, remove spaces around each, and drop empty ones
-        $names = @(([string]$row.'Partner Agency (Organization)') -split $sep | ForEach-Object { $_.Trim() } | Where-Object { $_ })
-        # Split the Partner Agency type cell the same way
-        $types = @(([string](Get-RowValue -Row $row -ColumnName "Partner Agency Organization Type")) -split $sep | ForEach-Object { $_.Trim() })
-        # Pair each name with its type
-        for ($i = 0; $i -lt $names.Count; $i++) {
-            # One type given -> it applies to every name; several -> matched by position; missing -> blank (= Unknown)
-            $t = if ($types.Count -eq 1) { $types[0] } elseif ($i -lt $types.Count) { $types[$i] } else { "" }
-            # Add the name and its type to the list
-            $partnerItems.Add(@{ Name = $names[$i]; Type = $t })
-        }
-
-        # Find or create each one - the same organization named twice is only used once
-        # The partner agencies found or created
-        $partners = @()
-        # Names already handled in this row
-        $seen = @{}
-        foreach ($item in $partnerItems) {                                                  # each partner agency in turn
-            # The name in lower case with single spaces, so "OPWDD" and "opwdd" count as the same
-            $nameKey = ($item.Name -replace '\s+', ' ').ToLower()
-            # Already handled in this row -> skip it
-            if ($seen.ContainsKey($nameKey)) { continue }
-            # Remember it as handled
-            $seen[$nameKey] = $true
-            # Find or create the organization and add it to the list
-            $partners += Resolve-Organization -Organizations $orgs -Name $item.Name -Role "partner agency" -Type $item.Type
-        }
-        # Write their IDs into the log line, separated by ";"
-        $result.PartnerAgencyId = (@($partners | ForEach-Object { $_.Id }) -join ';')
-
-        # People section - a Subject / Source person that was set aside because an organization was
-        # also given. Found (or created) here, and added to the case when it is created in STEP 3.
-        # The people for the People section
-        $people = @()
-        foreach ($prefix in "Subject", "Source") {                                          # check Subject, then Source
-            # Is the organization cell filled?
-            $hasOrg  = ([string]$row."$prefix (Organization)").Trim()
-            # Is either name cell filled?
-            $hasName = ([string]$row."$prefix (Person First Name)").Trim() -or ([string]$row."$prefix (Person Last Name)").Trim()
-            # Both -> the organization was used as the Subject / Source, so the person goes to People
-            if ($hasOrg -and $hasName) {
-                # Find or create the person
-                $p = Resolve-Person -Persons $persons -FirstName $row."$prefix (Person First Name)" -LastName $row."$prefix (Person Last Name)" -Role "$($prefix.ToLower()) person (People)"
-                # Their People role: "Subject" for a Subject person, "Unknown" for a Source person
-                $type = if ($prefix -eq "Subject") { $SubjectPersonType } else { $SourcePersonType }
-                # Add them to the list sent with the case in STEP 3
-                $people += @{ PersonId = $p.Id; PersonType = $type; Name = $p.Name }
-            }
-        }
-
-        # STEP 3 - Create the case (unless an earlier run already did)
-        # An earlier run already created this case -> reuse its ID and number, don't create another
-        if ($previous -and $previous.CaseId) {
-            $caseId = [long]$previous.CaseId; $result.CaseNumber = $previous.CaseNumber     # reuse its ID and case number
-            Write-Host "  case already created earlier (ID $caseId) - only finishing the missing steps" -ForegroundColor Yellow # yellow note
-        }
-        # Dry run -> only say what would be created (grey); 0 is a placeholder case ID
-        elseif ($WhatIf) {
-            Write-Host "  [would create case '$($row.'Case Title')']" -ForegroundColor DarkGray # grey = would create
-            # List anyone who would go to the People section
-            foreach ($pp in $people) { Write-Host "  [would add to People: $($pp.Name) ($($pp.PersonType))]" -ForegroundColor DarkGray }
-            $caseId = 0                                                                     # 0 = placeholder case ID
-        }
-        # Real run -> create the case
-        else {
-            $caseType = if ($row.'Case Type') { $row.'Case Type' } else { $DefaultCaseType }   # empty cell = use the default
-            $jurisdiction = if (([string]$row.Jurisdiction).Trim()) { ([string]$row.Jurisdiction).Trim() } else { $DefaultJurisdiction }   # empty cell = use the default
-            # Get-RowValue ignores spaces, capitals and hidden characters in the header
-            $caseSubtype  = (Get-RowValue -Row $row -ColumnName "Case Subtype").Trim()
-            $receivedDate = if (([string]$row.'Received Date').Trim()) { ([string]$row.'Received Date').Trim() } else { $DefaultReceivedDate }   # empty cell = use the default
-            # Send the case to ArkCase (New-CaseFile is in Functions.psm1).
-            # The ` at the end of a line means "the command continues on the next line".
-            $case = New-CaseFile -Title $row.'Case Title' -CaseType $caseType `
-                        -CaseSubtype $caseSubtype -Jurisdiction $jurisdiction `
-                        -ReceivedDate (ConvertTo-ArkDate $receivedDate) `
-                        -Details (Get-CaseDetails -Row $row) -OriginatorId $originatorId `
-                        -People $people                                                     # anyone for the People section
-
-            # Take the new case's ID from ArkCase's reply (it can be called "id" or "caseId")
-            $caseId = if ($case.id) { [long]$case.id } else { [long]$case.caseId }
-            # No ID came back -> stop this row; check ArkCase before running again
-            if ($caseId -le 0) { throw "Case was sent but no ID came back - check ArkCase before rerunning." }
-            # Remember the case number (e.g. DOH_Inv_2026_0175) - the links in STEP 4 need it
-            $result.CaseNumber = $case.caseNumber
-            # Say so (green)
-            Write-Host "  case created: ID $caseId $($case.caseNumber)" -ForegroundColor Green
-            # List anyone added to the People section
-            foreach ($pp in $people) { Write-Host "  added to People: $($pp.Name) ($($pp.PersonType))" -ForegroundColor Green }
-        }
-        # Write the case ID into the log line
-        $result.CaseId = $caseId
-
-        # STEP 4 - Connect the Originating Source, the Subject and the Partner Agency (if any) to the case
-        #          (skips any that an earlier run already connected)
-        # Each link has a "Done" name for the log: SUBJECT, ORIGINATING_SOURCE, and for each
-        # Partner Agency its type plus the organization ID (e.g. PARTNER_AGENCY:147), so several
-        # partner agencies can each be remembered separately.
-        # The list of links to make
-        $links = @()
-        if ($source) {      # no Source in the sheet = no Originating Source link
-            $links += @{ Type = "ORIGINATING_SOURCE"; Party = $source; DoneName = "ORIGINATING_SOURCE" } # the Source link
-        }
-        # The Subject link is always there
-        $links += @{ Type = "SUBJECT"; Party = $subject; DoneName = "SUBJECT" }
-        # One Partner Agency link per partner agency
-        foreach ($p in $partners) {
-            $links += @{ Type = $PartnerAgencyLinkType; Party = $p; DoneName = "${PartnerAgencyLinkType}:$($p.Id)" } # one link per partner agency
-        }
-
-        # Make each link in turn
-        foreach ($link in $links) {
-            # Already in LinksDone (an earlier run made it) -> say so (grey) and skip it
-            if ($result.LinksDone -split ';' -contains $link.DoneName) { Write-Host "  $($link.Type) $($link.Party.Name) already linked earlier" -ForegroundColor DarkGray; continue }
-            # Dry run -> only say it would be made (grey)
-            if ($WhatIf) { Write-Host "  [would link $($link.Type): $($link.Party.Name)]" -ForegroundColor DarkGray; continue }
-
-            # Make the link in ArkCase (Add-CaseLink is in Functions.psm1)
-            Add-CaseLink -CaseId $caseId -CaseTitle $row.'Case Title' `
-                -PersonId $link.Party.Id -PersonName $link.Party.Name -TargetType $link.Party.TargetType -LinkType $link.Type `
-                -CaseNumber $result.CaseNumber                                              # the case number, as the screen sends it
-            # Say so (green)
-            Write-Host "  linked $($link.Type): $($link.Party.Name)" -ForegroundColor Green
-            # Add its Done name to LinksDone, so a rerun won't make it again
-            $result.LinksDone = (@($result.LinksDone -split ';' | Where-Object { $_ }) + $link.DoneName) -join ';'
-        }
-
-        # STEP 5 - Assign the case to the Lead Investigator.
-        #          If the cell is empty, no ArkCase user has that login, or the user is inactive,
-        #          the case is left unassigned (the row still counts as Done - the log shows why).
-        # Turn the Assignee cell into a login, e.g. "Brian Cruz" -> "brian.cruz@its.ny.gov"
-        $login = ConvertTo-Login $row.'Assignee (Lead Investigator)'
-        # Empty cell -> leave unassigned
-        if (-not $login) {
-            $result.Assignee = "Unassigned (blank)"                                         # note it for the log
-            Write-Host "  no assignee in sheet - left unassigned" -ForegroundColor DarkGray # grey note
-        }
-        # No ArkCase user with that login -> leave unassigned (yellow)
-        elseif (-not $users.ContainsKey($login.ToLower())) {
-            $result.Assignee = "Unassigned (no user '$login')"                              # note it for the log
-            Write-Host "  no ArkCase user '$login' - left unassigned" -ForegroundColor Yellow # yellow note
-        }
-        # The user exists but is disabled -> leave unassigned (yellow)
-        elseif (-not (Test-UserActive $users[$login.ToLower()])) {
-            $result.Assignee = "Unassigned (inactive user '$login')"                        # note it for the log
-            Write-Host "  '$login' is an inactive user - left unassigned" -ForegroundColor Yellow # yellow note
-        }
-        # An earlier run already assigned it -> skip (grey)
-        elseif ($result.LinksDone -split ';' -contains "ASSIGNEE") {
-            Write-Host "  assignee already set earlier" -ForegroundColor DarkGray           # grey note
-        }
-        # Dry run -> only say who it would be assigned to (grey)
-        elseif ($WhatIf) {
-            Write-Host "  [would assign to $login]" -ForegroundColor DarkGray               # grey = would assign
-        }
-        # Real run -> assign it
-        else {
-            # Set-CaseAssignee is in Functions.psm1
-            Set-CaseAssignee -CaseId $caseId -Login $login
-            # Say so (green)
-            Write-Host "  assigned to $login" -ForegroundColor Green
-            # Record the login, and add ASSIGNEE to LinksDone so a rerun won't do it again
-            $result.Assignee  = $login
-            $result.LinksDone = (@($result.LinksDone -split ';' | Where-Object { $_ }) + "ASSIGNEE") -join ';' # add ASSIGNEE to LinksDone, so a rerun won't do it again
-        }
-
-        # STEP 5b - Add the Participating Investigators as case participants (type $ParticipantType)
-        $investigators = @()                                                                   # the logins that will be added
-        foreach ($name in ((Get-RowValue -Row $row -ColumnName "Participating Investigator") -split [regex]::Escape($ParticipantSeparator))) {   # each name in the cell, split on the comma
-            if (-not $name.Trim()) { continue }                                                # empty piece (e.g. a trailing comma) - skip
-            $pLogin = ConvertTo-Login $name                                                    # "Amir Khan" -> "amir.khan@its.ny.gov"
-            if ($pLogin -and $pLogin -eq $login) { continue }                                  # already the assignee - skip
-            if (-not $pLogin -or -not $users.ContainsKey($pLogin) -or -not (Test-UserActive $users[$pLogin])) {   # no login, no such user, or inactive...
-                Write-Host "  '$($name.Trim())' is not an active ArkCase user - participant skipped" -ForegroundColor Yellow; continue   # ...say so (yellow) and skip
-            }
-            $investigators += $pLogin                                                          # good - add to the list
-        }
-        $investigators = @($investigators | Select-Object -Unique)                             # the same person named twice counts once
-        $result.Participants = $investigators -join ';'                                        # write them into the log line
-        if ($investigators -and $WhatIf) { Write-Host "  [would add participants: $($investigators -join ', ')]" -ForegroundColor DarkGray }   # dry run - only say who (grey)
-        elseif ($investigators) {                                                              # real run, and there is someone to add
-            $added = @(Add-CaseParticipants -CaseId $caseId -Logins $investigators -ParticipantType $ParticipantType)   # add them (skips anyone already on the case)
-            Write-Host "  participants added: $(if ($added) { $added -join ', ' } else { 'none new' })" -ForegroundColor Green   # say who was added (green)
-        }
-
-        # Every step worked: mark the row "DryRun" (test) or "Done" (real), and count it
-        $result.Status = if ($WhatIf) { "DryRun" } else { "Done" }
-        $done++                                                                             # count it
-    }
-    catch {                                                                                 # something failed on this row...
-        # Something went wrong on this row.
-        #   "Failed"                 = no case was created; the next run starts this row from the beginning
-        #   "CaseCreated-LinkFailed" = the case exists; the next run only finishes the missing steps
-        $result.Status = if ($result.CaseId) { "CaseCreated-LinkFailed" } else { "Failed" }
-        # Keep the error message for the log, show it in red, and count the failure
-        $result.Error  = Get-ErrorText $_
-        Write-Host "  FAILED: $($result.Error)" -ForegroundColor Red                        # show why
-        $failed++                                                                           # count it
-    }
-
-    # STEP 6 - Save this row's result to the log straight away (so nothing is lost if the script stops)
-    # (a dry run doesn't write to the log)
-    if (-not $WhatIf) {
-        # Put this row's line into the lookup list (replacing last time's line, if any)
-        $log[$key] = [pscustomobject]$result
-        # Write the whole log file again, with the columns in the fixed order
-        $log.Values | Select-Object $LogColumns | Export-Csv -LiteralPath $LogPath -NoTypeInformation -Encoding UTF8
+    if (-not $WhatIf -and $result.Status) {                                        # save this row straight away (real run only)
+        $closeLog[$key] = [pscustomobject]$result                                       # put this row's line in the log list
+        $closeLog.Values | Select-Object $LogColumns | Export-Csv -LiteralPath $CloseLogPath -NoTypeInformation -Encoding UTF8 # write the whole log file again
     }
 }
 
-# ----- Summary -----
-# Blank line, then the totals
-Write-Host ""
-Write-Host "Finished. Done: $done   Failed: $failed   Skipped: $skipped (already in ArkCase, duplicate or not migrated)" -ForegroundColor Cyan # the totals
-# After a real run, say where the log is
-if (-not $WhatIf) { Write-Host "Results saved to $LogPath" -ForegroundColor Cyan }
+Write-Host ""                                                                           # a blank line
+Write-Host "Finished. $(if ($WhatIf) { 'Would close' } else { 'Sent' }): $done   Failed: $failed   Skipped: $skipped   Duplicates: $dupes" -ForegroundColor Cyan # the totals
+if (-not $WhatIf) { Write-Host "Results saved to $CloseLogPath" -ForegroundColor Cyan } # after a real run, say where the log is
