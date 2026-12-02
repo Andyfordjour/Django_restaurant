@@ -1,1 +1,31 @@
-
+select 
+    c.cm_complaint_title as 'Matter Name',
+    c.cm_complaint_number as 'Matter Number',
+    c.cm_complaint_created as 'Date Created',
+    c.cm_complaint_status as 'Matter status',
+    c.cm_complaint_creator as 'Matter Initiator',
+    COALESCE(u.cm_full_name, p.cm_participant_ldap_id) as 'Assignee',
+    og.cm_participant_ldap_id as 'Owning group',
+    REGEXP_REPLACE(c.cm_complaint_details, '(<[^>]*>)|(&nbsp;)', '') as 'Summary of case',
+    case
+        when sm.upcoming_deadlines is not null then sm.upcoming_deadlines
+        when ram.upcoming_deadlines is not null then ram.upcoming_deadlines
+        when echm.upcoming_deadlines is not null then echm.upcoming_deadlines
+        when cchm.upcoming_deadlines is not null then cchm.upcoming_deadlines
+        when crsm.upcoming_deadlines is not null then crsm.upcoming_deadlines end as 'Upcoming deadlines'
+from acm_complaint c
+    left join acm_participant p 
+        on p.cm_participant_type = 'assignee' 
+        and p.cm_object_type = c.cm_object_type 
+        and p.cm_object_id = c.cm_complaint_id
+    left join acm_user u on u.cm_user_id = p.cm_participant_ldap_id
+    left join acm_participant og 
+        on og.cm_participant_type = 'owning group' 
+        and og.cm_object_type = c.cm_object_type 
+        and og.cm_object_id = c.cm_complaint_id
+    left join nysits_standard_matter sm on sm.cm_complaint_id = c.cm_complaint_id
+    left join nysits_reasonable_accommodation_matter ram on ram.cm_complaint_id = c.cm_complaint_id
+    left join nysits_employee_criminal_history_matter echm on echm.cm_complaint_id = c.cm_complaint_id
+    left join nysits_consultant_criminal_history_matter cchm on cchm.cm_complaint_id = c.cm_complaint_id
+    left join nysits_corporation_records_subpoena_matter crsm on crsm.cm_complaint_id = c.cm_complaint_id
+where c.cm_complaint_created >= NOW() - INTERVAL 30 DAY
