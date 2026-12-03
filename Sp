@@ -1,1 +1,261 @@
+# =====================================================================
+# MigrateFolders.ps1   (replaces MigrateFolderToCase.ps1)
+#
+# WHAT IT DOES
+#   Reads the same CSV as CreateCasesFromCsv.ps1 and, row by row:
+#     1. checks the record (case file or matter) with that Case Title exists in ArkCase
+#     2. takes the title's first word - everything before the first space - as its key:
+#           "DOH-0999 dr. First name vs lastname"  ->  key "DOH-0999"
+#     3. finds the folder in the source folder (one level only) whose first word is the same key,
+#        e.g. a folder called "DOH-0999" or "DOH-0999 Dr. Smith"
+#     4. copies everything inside that folder (folders and files, all levels) into the record's
+#        main folder in ArkCase
+#
+# CHECKS
+#   - title not in ArkCase / title there 2+ times           -> skipped (yellow / magenta)
+#   - 2+ records share the same key (first word)            -> skipped (one folder can't be split)
+#   - no folder with the key / 2+ folders with the key      -> skipped (yellow / magenta)
+#   - keys are compared as a WHOLE word, capitals ignored: "DOH-099" does NOT match "DOH-0999"
+#   - a folder that already exists in ArkCase               -> reused, not created again
+#   - a file with the same name already in that folder      -> skipped (grey), not uploaded again
+#   - empty (0-byte) files                                  -> skipped (ArkCase rejects them)
+#   - folders that no CSV row used are listed at the end, so nothing is silently missed
+#   So it is safe to run again: only what is missing gets added.
+#
+# HOW TO RUN IT
+#   .\MigrateFolders.ps1
+#     asks: environment, case files or matters, dry run or real run, the CSV, the source folder, then YES
+#   No questions:  .\MigrateFolders.ps1 -Environment Stage -Module Case -CsvPath "V:\...\Cases.csv" -SourceFolder "V:\...\DOH_INV" -WhatIf
+#
+# USES
+#   ScriptHelpers.ps1  - environment, run mode, YES, reading the CSV, error text, name tidying
+#   Functions.psm1     - Get-AllCases, Get-AllMatters, Get-RootFolderId, Get-FolderContents,
+#                        New-EcmFolder, Send-FileToFolder
+#
+# RESULTS
+#   FolderMigrationLog_<environment>.csv - one line per file/folder, as a record only
+#   (reruns are decided by what is in ArkCase, not by the log).
+# =====================================================================
+param(
+    [string]$ModulePath   = "V:\CLS\Bureaus\EESStaff\_scripts\_Briefcase\TestingEnvironment\Functions.psm1",   # the module with the API calls
+    [string]$LogFolder    = "V:\CLS\Bureaus\EESStaff\_scripts\_Briefcase\TestingEnvironment",                  # where the log is saved
+    [string]$Environment  = "",                                     # Stage or Prod - empty = ask
+    [string]$Module       = "",                                     # Case or Matter - empty = ask
+    [string]$CsvPath      = "",                                     # the CSV used for case creation - empty = ask
+    [string]$KeyColumn    = "Case Title",                           # the CSV column with the titles
+    [string]$SourceFolder = "",                                     # the folder holding one subfolder per record - empty = ask
+    [switch]$WhatIf                                                 # dry run: shows what would happen, changes nothing
+)
+
+# ----- SETUP -----
+. (Join-Path (Split-Path $ModulePath) "ScriptHelpers.ps1")                         # load the shared helpers (the dot runs the file inside this script)
+$EnvName = Start-BriefcaseScript -ModulePath $ModulePath -Environment $Environment  # secure connection + Functions.psm1 + Stage/Prod menu
+if (-not $EnvName) { return }                                                      # something went wrong -> stop (the reason is shown)
+
+foreach ($f in "Get-AllCases", "Get-AllMatters", "Get-RootFolderId", "Get-FolderContents", "New-EcmFolder", "Send-FileToFolder") {   # the API calls this script needs...
+    if (-not (Get-Command $f -ErrorAction SilentlyContinue)) {                     # ...one is missing from Functions.psm1
+        Write-Host "Function '$f' not found in $ModulePath - add the FOLDER MIGRATION section to the module." -ForegroundColor Red; return
+    }
+}
+
+# ----- CASE FILES OR MATTERS? -----
+if (-not $Module) {                                                                # not given -> ask
+    Write-Host "Which module?" -ForegroundColor Cyan
+    Write-Host "  1) Case files"
+    Write-Host "  2) Matters"
+    $answer = (Read-Host "Enter 1-2").Trim()
+    $Module = if ($answer -eq "1") { "Case" } elseif ($answer -eq "2") { "Matter" } else { "" }
+}
+if ($Module -eq "Case")       { $ObjectType = "CASE_FILE"; $Label = "case" }      # case files
+elseif ($Module -eq "Matter") { $ObjectType = "COMPLAINT"; $Label = "matter" }     # matters (stored as COMPLAINT in ArkCase)
+else { Write-Host "'$Module' is not Case or Matter - nothing done." -ForegroundColor Red; return }
+
+# ----- DRY RUN OR REAL RUN -----
+$mode = Get-RunMode -WhatIf:$WhatIf -RealRunText "creates folders and uploads files"   # asks only without -WhatIf
+if ($null -eq $mode) { return }                                                    # not 1 or 2 -> stop
+$WhatIf = $mode
+
+# ----- THE CSV (same as for case creation) -----
+$csv = Read-CsvFromFolder -Folder (Split-Path $ModulePath) -Path $CsvPath          # asks for the file (a name in the Functions.psm1 folder, or a full path)
+if (-not $csv) { return }                                                          # file not found -> stop
+$rows = @($csv.Rows | Where-Object { ([string]$_.$KeyColumn).Trim() })              # every row with a title
+
+# ----- THE SOURCE FOLDER: one level only, grouped by key (first word of the folder name) -----
+if (-not $SourceFolder) { $SourceFolder = Read-Host "Enter the full path of the source folder (one subfolder per $Label)" }   # not given -> ask
+$SourceFolder = $SourceFolder.Trim().Trim('"').Trim("'")                           # remove spaces and quotes ("Copy as path" adds quotes)
+if (-not (Test-Path -LiteralPath $SourceFolder -PathType Container)) { Write-Host "Folder not found: $SourceFolder" -ForegroundColor Red; return }
+$allFolders = @(Get-ChildItem -LiteralPath $SourceFolder -Directory)                # the folders directly inside it (no deeper)
+function Get-FirstWord { param([string]$Text)                                       # "DOH-0999 dr. Smith" -> "doh-0999" (capitals ignored)
+    return ((Get-NameKey $Text) -split ' ')[0]
+}
+$foldersByKey = @{}                                                                # key -> every folder with that key (2+ = duplicate)
+foreach ($d in $allFolders) {
+    $k = Get-FirstWord $d.Name                                                     # the folder's key
+    if ($foldersByKey.ContainsKey($k)) { $foldersByKey[$k] += $d } else { $foldersByKey[$k] = @($d) }
+}
+Write-Host "Found $($allFolders.Count) folder(s) in $SourceFolder" -ForegroundColor Cyan
+$LogPath = Join-Path $LogFolder "FolderMigrationLog_$EnvName.csv"                   # this environment's log
+
+if (-not (Confirm-Run -WhatIf:$WhatIf -Action "UPLOAD into $($Label)s" -DryRunText "DRY RUN - nothing will be created or uploaded." -Summary ([ordered]@{   # dry run notice, or summary + YES
+        Environment = "$EnvName   $Global:StageUrl"
+        Module      = "$Module ($ObjectType)"
+        CSV         = "$($csv.Path) ($($rows.Count) rows)"
+        Source      = "$SourceFolder ($($allFolders.Count) folders)"
+        Log         = $LogPath }))) { return }
+
+# ----- LOAD THE RECORDS: title -> every ID with that title -----
+Write-Host "Loading $($Label)s from ArkCase..." -ForegroundColor Cyan
+try { $records = if ($ObjectType -eq "CASE_FILE") { Get-AllCases } else { Get-AllMatters } }   # every case file or every matter
+catch { Write-Host "Could not load $($Label)s: $(Get-ErrorText $_)" -ForegroundColor Red; return }
+$byTitle = @{}                                                                     # tidied title -> list of IDs (2+ = duplicate)
+$byKey   = @{}                                                                     # key (first word of the title) -> list of IDs (2+ = shared key)
+foreach ($r in $records) {
+    $title = if ($r.title_parseable) { $r.title_parseable } else { $r.title_t }    # the title in the search results
+    if (-not $title) { continue }                                                  # no title -> can't be matched
+    $k = Get-NameKey $title                                                        # single spaces, lower case
+    if ($byTitle.ContainsKey($k)) { $byTitle[$k] += [string]$r.object_id_s } else { $byTitle[$k] = @([string]$r.object_id_s) }
+    $fw = Get-FirstWord $title                                                     # its key (first word)
+    if ($byKey.ContainsKey($fw)) { $byKey[$fw] += [string]$r.object_id_s } else { $byKey[$fw] = @([string]$r.object_id_s) }
+}
+Write-Host "Loaded $($records.Count) $Label(s) ($($byTitle.Count) different titles)." -ForegroundColor Cyan
+if ($records.Count -gt 0 -and $byTitle.Count -eq 0) { Write-Host "No titles found in the search results - tell Claude which field holds the title." -ForegroundColor Red; return }
+
+# ----- COUNTERS AND LOG -----
+$stats = [ordered]@{ Matched = 0; NotFound = 0; Duplicates = 0; SharedKey = 0; NoFolder = 0; DuplicateFolders = 0; FoldersCreated = 0; FoldersExisting = 0; FilesUploaded = 0; FilesExisting = 0; FilesEmpty = 0; Failed = 0 }   # for the summary
+$log = New-Object System.Collections.Generic.List[object]                          # one line per item, for the log file
+function Add-LogLine { param($Record, $Path, $Kind, $Result, $Detail)              # add one line to the log
+    $log.Add([pscustomobject]@{ Record = $Record; Path = $Path; Kind = $Kind; Result = $Result; Detail = $Detail; Time = (Get-Date).ToString("s") })
+}
+
+# ----- COPY ONE LOCAL FOLDER INTO ONE ARKCASE FOLDER (and everything inside it) -----
+# $FolderId = 0 means the ArkCase folder doesn't exist yet (dry run): everything inside is new.
+function Copy-FolderContents {
+    param([long]$RecordId, [string]$RecordTitle, [string]$LocalFolder, [long]$FolderId, [string]$Indent)
+
+    # What is already in this ArkCase folder (nothing to look at for a folder that doesn't exist yet)
+    $existing = if ($FolderId -gt 0) { Get-FolderContents -ObjectType $ObjectType -ObjectId $RecordId -FolderId $FolderId } else { @{ Folders = @{}; Files = @() } }
+
+    # 1. The files in this folder
+    foreach ($file in Get-ChildItem -LiteralPath $LocalFolder -File) {
+        if ($file.Length -eq 0) {                                                  # empty file -> ArkCase rejects it
+            Write-Host "$Indent[skipped] $($file.Name) (empty file)" -ForegroundColor Yellow
+            $stats.FilesEmpty++; Add-LogLine $RecordTitle $file.FullName "File" "Skipped" "empty (0 bytes)"; continue
+        }
+        if ($existing.Files -contains $file.Name.ToLower()) {                      # same name already there -> don't upload again
+            Write-Host "$Indent[exists]  $($file.Name)" -ForegroundColor DarkGray
+            $stats.FilesExisting++; continue
+        }
+        if ($WhatIf) { Write-Host "$Indent[would upload] $($file.Name) ($([math]::Round($file.Length / 1KB, 1)) KB)" -ForegroundColor DarkGray; $stats.FilesUploaded++; continue }
+        try {
+            Send-FileToFolder -ObjectType $ObjectType -ObjectId $RecordId -FolderId $FolderId -File $file   # upload it (Functions.psm1)
+            Write-Host "$Indent[uploaded] $($file.Name)" -ForegroundColor Green
+            $stats.FilesUploaded++; Add-LogLine $RecordTitle $file.FullName "File" "Uploaded" ""
+        }
+        catch {                                                                    # this file failed -> note it and carry on
+            $why = Get-ErrorText $_
+            Write-Host "$Indent[FAILED]  $($file.Name) - $why" -ForegroundColor Red
+            $stats.Failed++; Add-LogLine $RecordTitle $file.FullName "File" "Failed" $why
+        }
+    }
+
+    # 2. The subfolders: reuse or create, then go inside
+    foreach ($dir in Get-ChildItem -LiteralPath $LocalFolder -Directory) {
+        $key = $dir.Name.Trim().ToLower()                                          # compare names in lower case
+        if ($existing.Folders.ContainsKey($key)) {                                 # already there -> reuse it
+            $subId = $existing.Folders[$key]
+            Write-Host "$Indent[folder exists] $($dir.Name)" -ForegroundColor DarkGray
+            $stats.FoldersExisting++
+        }
+        elseif ($WhatIf) {                                                         # dry run -> would create it
+            Write-Host "$Indent[would create folder] $($dir.Name)" -ForegroundColor DarkGray
+            $stats.FoldersCreated++; $subId = 0
+        }
+        else {
+            try {
+                $subId = New-EcmFolder -ParentFolderId $FolderId -FolderName $dir.Name   # create it (Functions.psm1)
+                Write-Host "$Indent[folder created] $($dir.Name)" -ForegroundColor Cyan
+                $stats.FoldersCreated++; Add-LogLine $RecordTitle $dir.FullName "Folder" "Created" "ID $subId"
+            }
+            catch {                                                                # folder failed -> skip it and everything inside, carry on
+                $why = Get-ErrorText $_
+                Write-Host "$Indent[FAILED]  folder $($dir.Name) - $why (its contents were skipped)" -ForegroundColor Red
+                $stats.Failed++; Add-LogLine $RecordTitle $dir.FullName "Folder" "Failed" $why; continue
+            }
+        }
+        Copy-FolderContents -RecordId $RecordId -RecordTitle $RecordTitle -LocalFolder $dir.FullName -FolderId $subId -Indent "$Indent    "   # same again, one level down
+    }
+}
+
+# ----- GO THROUGH THE CSV ONE ROW AT A TIME -----
+$usedKeys = @{}                                                                    # keys a row looked for (to list unused folders at the end)
+foreach ($row in $rows) {
+    $title = ([string]$row.$KeyColumn).Trim()                                      # this row's title
+    $key   = Get-FirstWord $title                                                  # its key for matching, e.g. "doh-0999"
+    $shown = ($title -split '\s+')[0]                                             # the key as written, for messages, e.g. "DOH-0999"
+    $usedKeys[$key] = $true
+    Write-Host ""; Write-Host "[$title]"                                           # a blank line, then the title
+
+    # 1. Does the record exist?
+    $ids = @($byTitle[(Get-NameKey $title)] | Where-Object { $_ })                 # every record with this exact title
+    if ($ids.Count -eq 0) {                                                        # none -> skip
+        Write-Host "  no $Label with this title in ArkCase - skipped" -ForegroundColor Yellow
+        $stats.NotFound++; Add-LogLine $title "" "Record" "NotFound" ""; continue
+    }
+    if ($ids.Count -gt 1) {                                                        # 2+ -> can't tell which
+        Write-Host "  DUPLICATE - $($ids.Count) $($Label)s have this title (IDs $($ids -join ', ')) - skipped" -ForegroundColor Magenta
+        $stats.Duplicates++; Add-LogLine $title "" "Record" "Duplicate" ($ids -join ', '); continue
+    }
+    $keyIds = @($byKey[$key] | Where-Object { $_ })                                # every record whose title starts with the same key
+    if ($keyIds.Count -gt 1) {                                                     # 2+ -> one folder can't be split between them
+        Write-Host "  $($keyIds.Count) $($Label)s start with '$shown' (IDs $($keyIds -join ', ')) - skipped; make the first word unique" -ForegroundColor Magenta
+        $stats.SharedKey++; Add-LogLine $title "" "Record" "SharedKey" ($keyIds -join ', '); continue
+    }
+
+    # 2. Is there a folder for it?
+    $folders = @($foldersByKey[$key] | Where-Object { $_ })                        # every folder whose first word is the key
+    if ($folders.Count -eq 0) {                                                    # none -> skip
+        Write-Host "  no folder for '$shown' in $SourceFolder - skipped" -ForegroundColor Yellow
+        $stats.NoFolder++; Add-LogLine $title "" "Folder" "NoFolder" $shown; continue
+    }
+    if ($folders.Count -gt 1) {                                                    # 2+ -> can't tell which
+        Write-Host "  DUPLICATE - $($folders.Count) folders start with '$shown' ($(($folders.Name) -join ', ')) - skipped" -ForegroundColor Magenta
+        $stats.DuplicateFolders++; Add-LogLine $title "" "Folder" "DuplicateFolders" (($folders.Name) -join ', '); continue
+    }
+    $folder   = $folders[0]                                                        # exactly one -> this is the folder
+    $recordId = [long]$ids[0]                                                      # and this is the record
+    $stats.Matched++
+
+    # 3. Copy the folder's contents into the record's main folder
+    try {
+        $rootId = Get-RootFolderId -ObjectType $ObjectType -ObjectId $recordId      # the record's main folder
+        Write-Host "  $Label $recordId <- folder '$($folder.Name)' (main folder $rootId)" -ForegroundColor Cyan
+        Copy-FolderContents -RecordId $recordId -RecordTitle $title -LocalFolder $folder.FullName -FolderId $rootId -Indent "    "   # copy everything inside
+    }
+    catch {                                                                        # couldn't read the record's folders -> note it, next row
+        $why = Get-ErrorText $_
+        Write-Host "  FAILED: $why" -ForegroundColor Red
+        $stats.Failed++; Add-LogLine $title $folder.FullName "Record" "Failed" $why
+    }
+}
+
+# ----- FOLDERS THAT NO ROW USED -----
+$unused = @($allFolders | Where-Object { -not $usedKeys.ContainsKey((Get-FirstWord $_.Name)) })   # folders whose key no CSV row looked for
+if ($unused.Count -gt 0) {
+    Write-Host ""
+    Write-Host "$($unused.Count) folder(s) in $SourceFolder match no CSV row (not migrated):" -ForegroundColor Yellow
+    $unused | ForEach-Object { Write-Host "  $($_.Name)" -ForegroundColor Yellow; Add-LogLine "" $_.FullName "Folder" "Unused" "" }
+}
+
+# ----- SUMMARY -----
+Write-Host ""
+$verb = if ($WhatIf) { "would be" } else { "were" }                                # wording depends on the run
+Write-Host "Finished. Rows matched: $($stats.Matched)   $Label not found: $($stats.NotFound)   duplicate titles: $($stats.Duplicates)   shared keys: $($stats.SharedKey)" -ForegroundColor Cyan
+Write-Host "  No folder: $($stats.NoFolder)   duplicate folders: $($stats.DuplicateFolders)   unused folders: $($unused.Count)" -ForegroundColor Cyan
+Write-Host "  Folders: $($stats.FoldersCreated) $verb created, $($stats.FoldersExisting) already there" -ForegroundColor Cyan
+Write-Host "  Files:   $($stats.FilesUploaded) $verb uploaded, $($stats.FilesExisting) already there, $($stats.FilesEmpty) empty skipped" -ForegroundColor Cyan
+Write-Host "  Failed:  $($stats.Failed)" -ForegroundColor $(if ($stats.Failed) { "Red" } else { "Cyan" })
+if (-not $WhatIf -and $log.Count -gt 0) {                                          # real run -> add this run's lines to the log
+    $log | Export-Csv -LiteralPath $LogPath -NoTypeInformation -Encoding UTF8 -Append
+    Write-Host "Log: $LogPath" -ForegroundColor Cyan
+}
 
