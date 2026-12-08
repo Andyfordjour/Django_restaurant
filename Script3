@@ -1,1 +1,59 @@
+# =====================================================================
+# ListGroupUsers.ps1
+# WHAT IT DOES : Asks for a group, then lists its users' names and emails. Read-only - nothing is changed.
+# HOW TO RUN   : .\ListGroupUsers.ps1   (asks: environment, group, CSV or screen)
+#                No questions:  .\ListGroupUsers.ps1 -Environment Stage -Group DOH_INV_GROUP
+# USES         : ScriptHelpers.ps1 (Start-BriefcaseScript, Get-ErrorText)
+#                Functions.psm1    (GetUsersFromBriefcase)
+# =====================================================================
+
+# ----- PART 2: SETTINGS -----
+param(
+    [string]$ModulePath  = "V:\CLS\Bureaus\EESStaff\_scripts\_Briefcase\TestingEnvironment\Functions.psm1",          # the module with the API calls
+    [string]$HelpersPath = "V:\CLS\Bureaus\EESStaff\_scripts\_Briefcase\TestingEnvironment\ArrangedScript\ScriptHelpers.ps1",   # the shared helpers
+    [string]$OutputFolder = "V:\CLS\Bureaus\EESStaff\_scripts\_Briefcase\TestingEnvironment\ArrangedScript",   # where the CSV is saved
+    [string]$Environment = "",                                      # Stage or Prod - empty = ask
+    [string]$Group       = ""                                       # the group - empty = ask
+)
+
+# ----- PART 3: SETUP (helpers + environment) -----
+. $HelpersPath                                                                     # load the shared helpers (the dot runs the file inside this script)
+$EnvName = Start-BriefcaseScript -ModulePath $ModulePath -Environment $Environment  # secure connection + Functions.psm1 + Stage/Prod menu
+if (-not $EnvName) { return }                                                      # something went wrong -> stop (the reason is shown)
+
+# ----- PART 4: CHECK THE API FUNCTION EXISTS -----
+if (-not (Get-Command GetUsersFromBriefcase -ErrorAction SilentlyContinue)) {      # not in the module...
+    Write-Host "Function 'GetUsersFromBriefcase' not found in $ModulePath." -ForegroundColor Red; return   # ...say so and stop
+}
+
+# ----- PART 5: INPUTS - which group? -----
+if (-not $Group) { $Group = (Read-Host "Enter the group (e.g. DOH_INV_GROUP)").Trim() }   # not given -> ask
+if (-not $Group) { Write-Host "No group entered - nothing done." -ForegroundColor Red; return }   # still empty -> stop
+if ($Group -notmatch "@") { $Group = "$Group@ITS.NY.GOV" }                         # short name typed -> add the ending
+$Group = $Group.ToUpper()                                                          # group names are stored in capitals
+
+# ----- PART 6: LOAD THE USERS -----
+Write-Host "Loading users in $Group..." -ForegroundColor Cyan
+try   { $users = @(GetUsersFromBriefcase -NAME $Group) }                      # every user in that group
+catch { Write-Host "Could not load the group: $(Get-ErrorText $_)" -ForegroundColor Red; return }   # failed -> show why and stop
+if ($users.Count -eq 0) { Write-Host "No users found - check the group name." -ForegroundColor Yellow; return }   # empty -> probably a typo
+
+# ----- PART 7: BUILD THE LIST (name + email) -----
+$rows = $users |
+    Sort-Object name |                                                             # A to Z by name
+    Select-Object @{ n = "Name";  e = { $_.name } },                               # the user's full name
+                  @{ n = "Email"; e = { if ($_.email_lcs) { $_.email_lcs } else { $_.object_id_s } } }   # email (login if no email)
+
+# ----- PART 8: CSV OR SCREEN? -----
+$answer = (Read-Host "Save as a CSV? (Y/N)").Trim()                                # ask the user
+if ($answer -match '^(y|yes)$') {                                                  # Y or YES -> save a file
+    $groupShort = ($Group -split "@")[0]                                           # e.g. DOH_INV_GROUP (no @... in a file name)
+    $file = Join-Path $OutputFolder ("GroupUsers_{0}_{1}_{2}.csv" -f $groupShort, $EnvName, (Get-Date -Format "yyyy-MM-dd_HHmmss"))   # group + environment + date
+    $rows | Export-Csv -LiteralPath $file -NoTypeInformation -Encoding UTF8        # save it
+    Write-Host "Saved $($rows.Count) user(s) to $file" -ForegroundColor Cyan
+}
+else {                                                                             # anything else -> just show it
+    $rows | Format-Table -AutoSize                                                 # neat table in the terminal
+    Write-Host "$($rows.Count) user(s) in $Group" -ForegroundColor Cyan
+}
 
